@@ -1,0 +1,86 @@
+# nu-shell
+
+A macOS terminal built for running many Claude Code sessions at once. Tabs are
+grouped by the project folder they're in, and Claude sessions can be forked
+into a new tab with one key.
+
+## Run it
+
+```sh
+cargo run --release                     # restores your last tabs
+cargo run --release -- ~/Work/foo       # also opens a shell in ~/Work/foo
+cargo run --release -- --claude .       # also opens a Claude session here
+```
+
+## Keys
+
+| Key | Does |
+|---|---|
+| ⌘T | New shell in the current tab's folder |
+| ⌘E | New Claude session in the current tab's folder |
+| ⌘D | Fork the current Claude session into a new tab |
+| ⌘W | Close tab |
+| ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
+| ⌃Tab / ⌃⇧Tab | Next / previous folder |
+| ⌘⇧] / ⌘⇧[ (or ⌘⌥↓ / ⌘⌥↑) | Next / previous tab in this folder |
+| ⌘C / ⌘V | Copy selection / paste |
+| ⌘K | Clear scrollback |
+| ⌘= / ⌘- / ⌘0 | Font size |
+
+Option is sent as Meta, and Shift+Enter sends a newline to Claude without submitting.
+
+## How it works
+
+**Folders.** Every 400 ms the app asks macOS for each tab's shell cwd. A tab
+belongs to the git repo containing that directory, or to the directory itself
+outside a repo. `cd` into another project and the tab moves to that folder.
+New tabs open in the focused tab's live cwd.
+
+**Claude sessions.** nu-shell picks the session ID for every Claude it starts:
+`claude --session-id <id>`. Forking runs
+`claude --resume <parent> --fork-session --session-id <child>` in a new tab
+in the same folder. The child gets the parent's whole conversation and its own
+ID, and the parent's transcript is untouched. For a `claude` you typed by hand,
+fork falls back to `--continue --fork-session`, which forks the most recent
+conversation in that folder.
+
+**Status.** Claude is launched with a `--settings` layer that adds hooks
+(SessionStart, UserPromptSubmit, PostToolUse, Stop, Notification, SessionEnd).
+Each hook writes its payload to
+`~/Library/Application Support/nu-shell/hooks/<tab>.<event>.json`, with the
+tab found through `NU_SHELL_TAB_ID`. The sidebar shows the result:
+
+| Icon | Means |
+|---|---|
+| ⠋ (spinning) | working |
+| ◆ | waiting on you (permission prompt, or idle) |
+| ✓ | finished while you were elsewhere |
+| ✻ | idle |
+| › | plain shell |
+
+Hooks also report the live session ID, which changes on `/clear`, so fork
+always forks what's on screen.
+
+**Restore.** Open tabs are saved to
+`~/Library/Application Support/nu-shell/state.json`. Tabs that were running
+Claude come back with `claude --resume <id>`.
+
+## Stack
+
+Rust: [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) for
+VT parsing and the PTY, and [`eframe`/egui](https://github.com/emilk/egui) on
+wgpu/Metal for the window. The app's own footprint is about 75 MB, against
+about 200 MB for each `claude` process it runs.
+
+| File | Role |
+|---|---|
+| `src/session.rs` | One PTY and its terminal state. No UI, tested headlessly |
+| `src/input.rs` | Keys, paste and mouse to escape sequences |
+| `src/render.rs` | Paints the grid. Box-drawing characters are drawn as lines |
+| `src/claude.rs` | Claude launch arguments, hook settings, reading hook state |
+| `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
+| `src/state.rs` | Saved tabs and folder grouping |
+| `src/app.rs` | Sidebar, shortcuts, the terminal widget |
+| `src/snapshot.rs` | Debug screenshots (see CLAUDE.md) |
+
+`cargo test` runs the unit tests and headless PTY tests.

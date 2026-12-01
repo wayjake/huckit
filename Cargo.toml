@@ -1,0 +1,24 @@
+[package]
+name = "nu-shell"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal for running many Claude Code sessions, organized by project folder"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+eframe = "0.38.0"
+libc = "0.2.191"
+png = "0.18"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+# Optimize dependencies even in debug builds. The terminal parser and renderer
+# are too slow unoptimized, but our own crate stays fast to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

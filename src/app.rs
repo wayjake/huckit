@@ -1,0 +1,1198 @@
+//! The window: folders in a sidebar, the active session filling the rest.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
+
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::TermMode;
+use eframe::egui::{
+    self, Align2, Color32, Event, EventFilter, FontFamily, FontId, Key, Modifiers, PointerButton,
+    Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand,
+};
+
+use crate::claude::{self, AgentStatus, ClaudeLaunch};
+use crate::input::{self, MouseButton};
+use crate::procinfo;
+use crate::render::{self, Metrics};
+use crate::session::{self, Session, SpawnOptions, Waker};
+use crate::snapshot;
+use crate::state::{self, Saved, SavedTab};
+use crate::theme;
+
+const SIDEBAR_WIDTH: f32 = 236.0;
+const HEADER_HEIGHT: f32 = 30.0;
+const PAD: f32 = 8.0;
+const DEFAULT_FONT_SIZE: f32 = 13.0;
+const POLL_EVERY: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabKind {
+    Shell,
+    Claude,
+}
+
+struct Tab {
+    id: u64,
+    /// Names this tab's hook files, and is exported as `NU_SHELL_TAB_ID`.
+    uuid: String,
+    session: Session,
+    kind: TabKind,
+    cwd: PathBuf,
+    group: PathBuf,
+    /// The Claude session this tab is (or was last) running.
+    claude_session: Option<String>,
+    transcript: Option<PathBuf>,
+    forked_from: Option<String>,
+    /// What's in the foreground right now, e.g. "zsh", "claude", "npm".
+    foreground: String,
+    claude_running: bool,
+    status: Option<AgentStatus>,
+    status_at: Option<SystemTime>,
+    status_message: Option<String>,
+    /// Something happened while you were looking elsewhere.
+    unseen: bool,
+    title: Option<String>,
+}
+
+impl Tab {
+    fn is_claude(&self) -> bool {
+        self.claude_running || self.kind == TabKind::Claude || self.claude_session.is_some()
+    }
+
+    fn label(&self) -> String {
+        let is_user_host = |t: &str| t.split_once(':').is_some_and(|(a, _)| a.contains('@'));
+        if let Some(title) = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty() && !is_user_host(t)) {
+            return title.to_string();
+        }
+        if self.claude_running || (self.kind == TabKind::Claude && self.status != Some(AgentStatus::Ended)) {
+            return if self.forked_from.is_some() { "claude (fork)".into() } else { "claude".into() };
+        }
+        // Shell themes often title the window "user@host:~/path"; the path
+        // alone is enough here.
+        if let Some(title) = &self.title
+            && let Some((user_host, path)) = title.split_once(':')
+            && user_host.contains('@')
+            && !path.trim().is_empty()
+        {
+            return path.trim().to_string();
+        }
+        self.foreground.clone()
+    }
+}
+
+/// What to open on launch, from the command line.
+pub struct Start {
+    pub dir: Option<PathBuf>,
+    pub claude: bool,
+}
+
+enum Launch {
+    Shell,
+    Claude(ClaudeLaunch),
+}
+
+pub struct App {
+    tabs: Vec<Tab>,
+    active: Option<u64>,
+    next_id: u64,
+    folder_order: Vec<PathBuf>,
+    last_in_folder: HashMap<PathBuf, u64>,
+    font_size: f32,
+    metrics: Option<Metrics>,
+    waker: Waker,
+    hooks_dir: PathBuf,
+    last_poll: Instant,
+    dirty_since: Option<Instant>,
+    toast: Option<(String, Instant)>,
+    window_focused: bool,
+    window_title: String,
+    fallback_cwd: PathBuf,
+    wheel_accum: f32,
+    mouse_down: Option<MouseButton>,
+    last_mouse_cell: Option<(usize, usize)>,
+    /// Frames left to keep painting while a snapshot is pending.
+    snapshot_frames: u8,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> App {
+        let start_dir = start.dir.clone();
+        setup_fonts(&cc.egui_ctx);
+        setup_style(&cc.egui_ctx);
+
+        let ctx = cc.egui_ctx.clone();
+        let waker: Waker = Arc::new(move |visible| {
+            if visible {
+                ctx.request_repaint();
+            } else {
+                // Background tabs only need to update their sidebar status.
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        });
+
+        let hooks_dir = claude::hooks_dir();
+        let _ = std::fs::create_dir_all(&hooks_dir);
+        prune_old_hook_files(&hooks_dir);
+
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+        let launch_dir = std::env::current_dir().ok().filter(|d| d != Path::new("/"));
+        let fallback_cwd = start_dir.clone().or(launch_dir).unwrap_or(home);
+
+        let mut app = App {
+            tabs: Vec::new(),
+            active: None,
+            next_id: 1,
+            folder_order: Vec::new(),
+            last_in_folder: HashMap::new(),
+            font_size: DEFAULT_FONT_SIZE,
+            metrics: None,
+            waker,
+            hooks_dir,
+            last_poll: Instant::now(),
+            dirty_since: None,
+            toast: None,
+            window_focused: true,
+            window_title: String::new(),
+            fallback_cwd: fallback_cwd.clone(),
+            wheel_accum: 0.0,
+            mouse_down: None,
+            last_mouse_cell: None,
+            snapshot_frames: 0,
+        };
+
+        app.restore(state::load());
+        if start.dir.is_some() || start.claude {
+            let dir = start.dir.unwrap_or_else(|| fallback_cwd.clone());
+            let launch = if start.claude { Launch::Claude(ClaudeLaunch::New) } else { Launch::Shell };
+            app.spawn(dir, launch);
+        }
+        if app.tabs.is_empty() {
+            app.spawn(fallback_cwd, Launch::Shell);
+        }
+        app
+    }
+
+    // ---- tabs ------------------------------------------------------------
+
+    fn restore(&mut self, saved: Saved) {
+        let mut ids = Vec::new();
+        for tab in saved.tabs {
+            if !tab.cwd.is_dir() {
+                continue;
+            }
+            let resumable = tab.claude_session.as_ref().filter(|id| {
+                let transcript = tab.transcript.clone().or_else(|| claude::transcript_path(&tab.cwd, id));
+                transcript.is_some_and(|t| t.exists())
+            });
+            let launch = match resumable {
+                Some(id) => Launch::Claude(ClaudeLaunch::Resume { session: id.clone() }),
+                None => Launch::Shell,
+            };
+            let id = self.spawn(tab.cwd.clone(), launch);
+            if let Some(id) = id
+                && let Some(t) = self.tab_mut(id)
+            {
+                t.forked_from = tab.forked_from.clone();
+            }
+            ids.push(id);
+        }
+        if let Some(Some(id)) = saved.active.and_then(|i| ids.get(i).copied()) {
+            self.activate(id);
+        }
+    }
+
+    fn spawn(&mut self, cwd: PathBuf, launch: Launch) -> Option<u64> {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let (kind, command, claude_session, forked_from) = match &launch {
+            Launch::Shell => (TabKind::Shell, None, None, None),
+            Launch::Claude(cl) => {
+                let session_id = match cl {
+                    ClaudeLaunch::Resume { session } => session.clone(),
+                    _ => uuid::Uuid::new_v4().to_string(),
+                };
+                let parent = match cl {
+                    ClaudeLaunch::Fork { parent } => parent.clone().or_else(|| Some("latest".into())),
+                    _ => None,
+                };
+                (TabKind::Claude, Some(cl.command_line(&session_id)), Some(session_id), parent)
+            }
+        };
+
+        let mut env = HashMap::new();
+        env.insert(claude::TAB_ENV.to_string(), uuid.clone());
+        env.insert(claude::HOOKS_ENV.to_string(), self.hooks_dir.to_string_lossy().into_owned());
+
+        let (cols, rows) = self.active_tab().map(|t| t.session.size()).unwrap_or((100, 30));
+        let (cw, ch) = self.metrics.as_ref().map(|m| (m.cell_w as u16, m.cell_h as u16)).unwrap_or((8, 16));
+        let opts = SpawnOptions {
+            cwd: cwd.clone(),
+            program: Some(session::login_shell(command)),
+            env,
+            cols,
+            rows,
+            cell_width: cw,
+            cell_height: ch,
+        };
+        let session = match Session::spawn(opts, self.waker.clone()) {
+            Ok(s) => s,
+            Err(err) => {
+                self.toast(format!("Couldn't start a shell: {err}"));
+                return None;
+            }
+        };
+
+        let id = self.next_id;
+        self.next_id += 1;
+        let group = state::group_root(&cwd);
+        self.tabs.push(Tab {
+            id,
+            uuid,
+            session,
+            kind,
+            cwd,
+            group: group.clone(),
+            claude_session,
+            transcript: None,
+            forked_from,
+            foreground: procinfo::short_name(&session::user_shell()),
+            claude_running: kind == TabKind::Claude,
+            status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
+            status_at: None,
+            status_message: None,
+            unseen: false,
+            title: None,
+        });
+        if !self.folder_order.contains(&group) {
+            self.folder_order.push(group);
+        }
+        self.activate(id);
+        self.mark_dirty();
+        Some(id)
+    }
+
+    fn close(&mut self, id: u64) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let tab = self.tabs.remove(idx);
+        claude::clear_hook_state(&self.hooks_dir, &tab.uuid);
+        self.fallback_cwd = tab.cwd.clone();
+        if self.active == Some(id) {
+            self.active = None;
+            // Stay in the same folder if it has anything left.
+            let next = self
+                .tabs
+                .iter()
+                .filter(|t| t.group == tab.group)
+                .map(|t| t.id)
+                .next_back()
+                .or_else(|| self.tabs.get(idx.saturating_sub(1)).map(|t| t.id));
+            if let Some(next) = next {
+                self.activate(next);
+            }
+        }
+        self.cleanup_folders();
+        self.mark_dirty();
+    }
+
+    fn activate(&mut self, id: u64) {
+        let previous = self.active;
+        self.active = Some(id);
+        for tab in &mut self.tabs {
+            let visible = tab.id == id;
+            tab.session.set_visible(visible);
+            if visible {
+                tab.unseen = false;
+                self.last_in_folder.insert(tab.group.clone(), id);
+            }
+        }
+        if previous != Some(id) {
+            self.send_focus(previous, false);
+            self.send_focus(Some(id), true);
+            self.mark_dirty();
+        }
+    }
+
+    /// Tell programs that asked (focus reporting) when their tab gains or
+    /// loses focus.
+    fn send_focus(&self, id: Option<u64>, focused: bool) {
+        if let Some(tab) = id.and_then(|id| self.tab(id))
+            && tab.session.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
+        {
+            tab.session.write(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
+        }
+    }
+
+    fn tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.active.and_then(|id| self.tab(id))
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let id = self.active?;
+        self.tab_mut(id)
+    }
+
+    /// The live directory of the focused tab, asked fresh from the OS.
+    fn current_cwd(&self) -> PathBuf {
+        self.active_tab()
+            .map(|t| procinfo::cwd_of(t.session.pid).unwrap_or_else(|| t.cwd.clone()))
+            .unwrap_or_else(|| self.fallback_cwd.clone())
+    }
+
+    fn new_shell(&mut self) {
+        let cwd = self.current_cwd();
+        self.spawn(cwd, Launch::Shell);
+    }
+
+    fn new_claude(&mut self) {
+        let cwd = self.current_cwd();
+        self.spawn(cwd, Launch::Claude(ClaudeLaunch::New));
+    }
+
+    fn fork_active(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        if !tab.is_claude() {
+            self.toast("No Claude session in this tab to fork. ⌘E starts one.".into());
+            return;
+        }
+        // A hand-typed `claude` never reported its ID; `--continue` forks the
+        // most recent conversation in the folder instead.
+        let parent = tab.claude_session.clone();
+        let cwd = tab.cwd.clone();
+        let parent_label = tab.label();
+        if let Some(id) = self.spawn(cwd, Launch::Claude(ClaudeLaunch::Fork { parent })) {
+            self.toast(format!("Forked “{parent_label}”"));
+            let _ = id;
+        }
+    }
+
+    // ---- folders ---------------------------------------------------------
+
+    fn folders(&self) -> Vec<(PathBuf, Vec<u64>)> {
+        self.folder_order
+            .iter()
+            .map(|f| (f.clone(), self.tabs.iter().filter(|t| &t.group == f).map(|t| t.id).collect::<Vec<_>>()))
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect()
+    }
+
+    fn cleanup_folders(&mut self) {
+        let tabs = &self.tabs;
+        self.folder_order.retain(|f| tabs.iter().any(|t| &t.group == f));
+        for tab in &self.tabs {
+            if !self.folder_order.contains(&tab.group) {
+                self.folder_order.push(tab.group.clone());
+            }
+        }
+    }
+
+    fn activate_folder(&mut self, folder: &Path) {
+        let remembered = self.last_in_folder.get(folder).copied().filter(|id| self.tab(*id).is_some_and(|t| t.group == folder));
+        let id = remembered.or_else(|| self.tabs.iter().filter(|t| t.group == folder).map(|t| t.id).next_back());
+        if let Some(id) = id {
+            self.activate(id);
+        }
+    }
+
+    fn cycle_folder(&mut self, delta: isize) {
+        let folders = self.folders();
+        if folders.is_empty() {
+            return;
+        }
+        let current = self.active_tab().map(|t| t.group.clone());
+        let idx = folders.iter().position(|(f, _)| Some(f) == current.as_ref()).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(folders.len() as isize) as usize;
+        let folder = folders[next].0.clone();
+        self.activate_folder(&folder);
+    }
+
+    fn cycle_tab_in_folder(&mut self, delta: isize) {
+        let Some(active) = self.active_tab() else { return };
+        let group = active.group.clone();
+        let ids: Vec<u64> = self.tabs.iter().filter(|t| t.group == group).map(|t| t.id).collect();
+        let idx = ids.iter().position(|id| Some(*id) == self.active).unwrap_or(0) as isize;
+        let next = ids[(idx + delta).rem_euclid(ids.len() as isize) as usize];
+        self.activate(next);
+    }
+
+    // ---- polling ---------------------------------------------------------
+
+    /// Refresh what we know about every tab: its directory, what's running in
+    /// it, what its Claude last reported, and whether it exited.
+    fn poll(&mut self) {
+        let mut exited = Vec::new();
+        let mut regrouped = false;
+        let window_focused = self.window_focused;
+        let active = self.active;
+        for tab in &mut self.tabs {
+            if tab.session.exited() {
+                exited.push(tab.id);
+                continue;
+            }
+            if let Some(cwd) = procinfo::cwd_of(tab.session.pid)
+                && cwd != tab.cwd
+            {
+                tab.group = state::group_root(&cwd);
+                tab.cwd = cwd;
+                regrouped = true;
+            }
+
+            let fg = procinfo::foreground_pgid(tab.session.master_fd).and_then(procinfo::exe_path);
+            if let Some(path) = fg {
+                tab.claude_running = procinfo::is_claude_exe(&path);
+                tab.foreground = procinfo::short_name(&path);
+            }
+
+            if let Some(hook) = claude::read_hook_state(&self.hooks_dir, &tab.uuid)
+                && Some(hook.changed_at) != tab.status_at
+            {
+                tab.status_at = Some(hook.changed_at);
+                if hook.session_id.is_some() {
+                    tab.claude_session = hook.session_id;
+                }
+                if hook.transcript.is_some() {
+                    tab.transcript = hook.transcript;
+                }
+                tab.status_message = hook.message;
+                let looking = active == Some(tab.id) && window_focused;
+                if matches!(hook.status, AgentStatus::Done | AgentStatus::NeedsInput) && !looking {
+                    tab.unseen = true;
+                }
+                tab.status = Some(hook.status);
+            }
+
+            if tab.session.shared.bell.swap(false, Ordering::Relaxed)
+                && (active != Some(tab.id) || !window_focused)
+            {
+                tab.unseen = true;
+            }
+            tab.title = tab.session.shared.title.lock().unwrap().clone();
+        }
+        for id in exited {
+            self.close(id);
+        }
+        if snapshot::take_request() {
+            self.write_snapshot_text();
+            self.snapshot_frames = 10;
+        }
+        if regrouped {
+            self.cleanup_folders();
+            if let Some(tab) = self.active_tab() {
+                let (group, id) = (tab.group.clone(), tab.id);
+                self.last_in_folder.insert(group, id);
+            }
+            self.mark_dirty();
+        }
+    }
+
+    fn write_snapshot_text(&self) {
+        let mut out = String::new();
+        for (folder, ids) in self.folders() {
+            for id in ids {
+                let Some(tab) = self.tab(id) else { continue };
+                let active = if self.active == Some(id) { " (active)" } else { "" };
+                out.push_str(&format!(
+                    "=== {} / {}{active}  kind={:?} fg={} claude_running={} status={:?} session={:?} forked_from={:?} cwd={}\n",
+                    state::folder_name(&folder),
+                    tab.label(),
+                    tab.kind,
+                    tab.foreground,
+                    tab.claude_running,
+                    tab.status,
+                    tab.claude_session,
+                    tab.forked_from,
+                    tab.cwd.display(),
+                ));
+                out.push_str(&tab.session.screen_text());
+            }
+        }
+        snapshot::write_text(&out);
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    fn save(&mut self) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| SavedTab {
+                cwd: t.cwd.clone(),
+                // Resume Claude next launch unless it had exited.
+                claude_session: (t.claude_running
+                    || (t.kind == TabKind::Claude && t.status != Some(AgentStatus::Ended)))
+                .then(|| t.claude_session.clone())
+                .flatten(),
+                transcript: t.transcript.clone(),
+                forked_from: t.forked_from.clone(),
+            })
+            .collect();
+        let active = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        state::save(&Saved { tabs, active });
+        self.dirty_since = None;
+    }
+
+    fn toast(&mut self, message: String) {
+        self.toast = Some((message, Instant::now()));
+    }
+
+    // ---- input -----------------------------------------------------------
+
+    /// App shortcuts. Returns true if the key was ours.
+    fn shortcut(&mut self, ctx: &egui::Context, key: Key, m: Modifiers) -> bool {
+        let cmd = m.mac_cmd || (m.command && !cfg!(target_os = "macos"));
+        if m.ctrl && key == Key::Tab {
+            self.cycle_folder(if m.shift { -1 } else { 1 });
+            return true;
+        }
+        if !cmd {
+            return false;
+        }
+        match key {
+            Key::T => self.new_shell(),
+            Key::E => self.new_claude(),
+            Key::D => self.fork_active(),
+            Key::W => {
+                if let Some(id) = self.active {
+                    self.close(id);
+                }
+            }
+            Key::Q => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Key::K => {
+                if let Some(tab) = self.active_tab() {
+                    tab.session.term.lock().grid_mut().clear_history();
+                    tab.session.write(&b"\x0c"[..]);
+                }
+            }
+            Key::CloseBracket | Key::CloseCurlyBracket if m.shift => self.cycle_tab_in_folder(1),
+            Key::OpenBracket | Key::OpenCurlyBracket if m.shift => self.cycle_tab_in_folder(-1),
+            Key::ArrowDown if m.alt => self.cycle_tab_in_folder(1),
+            Key::ArrowUp if m.alt => self.cycle_tab_in_folder(-1),
+            Key::Equals | Key::Plus => self.set_font_size(self.font_size + 1.0),
+            Key::Minus => self.set_font_size(self.font_size - 1.0),
+            Key::Num0 => self.set_font_size(DEFAULT_FONT_SIZE),
+            _ => {
+                let n = match key {
+                    Key::Num1 => 1, Key::Num2 => 2, Key::Num3 => 3, Key::Num4 => 4, Key::Num5 => 5,
+                    Key::Num6 => 6, Key::Num7 => 7, Key::Num8 => 8, Key::Num9 => 9,
+                    _ => return false,
+                };
+                let folders = self.folders();
+                // ⌘9 is always the last folder, as in browsers.
+                let idx = if n == 9 { folders.len().saturating_sub(1) } else { n - 1 };
+                if let Some((folder, _)) = folders.get(idx) {
+                    let folder = folder.clone();
+                    self.activate_folder(&folder);
+                }
+            }
+        }
+        true
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        self.font_size = size.clamp(8.0, 32.0);
+        self.metrics = None;
+    }
+
+    fn write_to_active(&self, bytes: Vec<u8>) {
+        if let Some(tab) = self.active_tab() {
+            {
+                let mut term = tab.session.term.lock();
+                term.selection = None;
+                term.scroll_display(Scroll::Bottom);
+            }
+            tab.session.write(bytes);
+        }
+    }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context, events: &[Event]) {
+        let mode = self.active_tab().map(|t| *t.session.term.lock().mode()).unwrap_or(TermMode::empty());
+        // Option+key is sent as Meta, so drop the composed character macOS
+        // also reports for it.
+        let mut skip_text = false;
+        for event in events {
+            match event {
+                Event::Key { key, pressed: true, modifiers, .. } => {
+                    if self.shortcut(ctx, *key, *modifiers) {
+                        skip_text = true;
+                        continue;
+                    }
+                    if let Some(bytes) = input::encode_key(*key, *modifiers, mode) {
+                        self.write_to_active(bytes);
+                        if modifiers.alt || modifiers.ctrl {
+                            skip_text = true;
+                        }
+                    }
+                }
+                Event::Text(text) if !skip_text => self.write_to_active(text.clone().into_bytes()),
+                Event::Ime(egui::ImeEvent::Commit(text)) => self.write_to_active(text.clone().into_bytes()),
+                Event::Paste(text) => self.write_to_active(input::encode_paste(text, mode)),
+                Event::Copy | Event::Cut => {
+                    if let Some(text) = self.active_tab().and_then(|t| t.session.term.lock().selection_to_string()) {
+                        ctx.copy_text(text);
+                    }
+                }
+                Event::WindowFocused(focused) => {
+                    self.window_focused = *focused;
+                    self.send_focus(self.active, *focused);
+                    if *focused && let Some(tab) = self.active_tab_mut() {
+                        tab.unseen = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- drawing ---------------------------------------------------------
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
+        // Room for the traffic-light buttons in the transparent title bar.
+        ui.add_space(HEADER_HEIGHT + 4.0);
+        let mut clicked: Option<u64> = None;
+        let mut folder_clicked: Option<PathBuf> = None;
+        let mut close: Option<u64> = None;
+        let mut fork: Option<u64> = None;
+        let active_group = self.active_tab().map(|t| t.group.clone());
+        let width = ui.available_width();
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (n, (folder, ids)) in self.folders().into_iter().enumerate() {
+                let is_active_folder = active_group.as_ref() == Some(&folder);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+                let painter = ui.painter();
+                if resp.hovered() {
+                    painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                }
+                let name_color = if is_active_folder { theme::TEXT } else { theme::MUTED };
+                painter.text(
+                    rect.left_center() + Vec2::new(10.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    state::folder_name(&folder),
+                    FontId::new(13.0, FontFamily::Name(render::BOLD_FAMILY.into())),
+                    name_color,
+                );
+                if n < 9 {
+                    painter.text(
+                        rect.right_center() - Vec2::new(10.0, 0.0),
+                        Align2::RIGHT_CENTER,
+                        format!("⌘{}", n + 1),
+                        FontId::proportional(11.0),
+                        theme::MUTED,
+                    );
+                }
+                let resp = resp.on_hover_text(state::tildify(&folder));
+                if resp.clicked() {
+                    folder_clicked = Some(folder.clone());
+                }
+
+                for id in ids {
+                    let Some(tab) = self.tab(id) else { continue };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+                    let painter = ui.painter();
+                    let selected = self.active == Some(id);
+                    if selected {
+                        painter.rect_filled(rect, 4.0, theme::SIDEBAR_ACTIVE);
+                    } else if resp.hovered() {
+                        painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                    }
+                    let (icon, icon_color) = status_icon(tab, now);
+                    painter.text(
+                        rect.left_center() + Vec2::new(22.0, 0.0),
+                        Align2::CENTER_CENTER,
+                        icon,
+                        FontId::monospace(12.0),
+                        icon_color,
+                    );
+                    let text_color = if selected { theme::TEXT } else { Color32::from_gray(0xa8) };
+                    let label = truncate(&tab.label(), 26);
+                    painter.text(
+                        rect.left_center() + Vec2::new(34.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(12.5),
+                        text_color,
+                    );
+                    if tab.unseen {
+                        painter.circle_filled(rect.right_center() - Vec2::new(12.0, 0.0), 3.5, unseen_color(tab));
+                    }
+
+                    let resp = resp.on_hover_text(tab_tooltip(tab));
+                    if resp.clicked() {
+                        clicked = Some(id);
+                    }
+                    let is_claude = tab.is_claude();
+                    resp.context_menu(|ui| {
+                        if is_claude && ui.button("Fork session  ⌘D").clicked() {
+                            fork = Some(id);
+                        }
+                        if ui.button("Close  ⌘W").clicked() {
+                            close = Some(id);
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+            }
+        });
+
+        if let Some(folder) = folder_clicked {
+            self.activate_folder(&folder);
+        }
+        if let Some(id) = clicked {
+            self.activate(id);
+        }
+        if let Some(id) = fork {
+            self.activate(id);
+            self.fork_active();
+        }
+        if let Some(id) = close {
+            self.close(id);
+        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui.small_button("+ shell").on_hover_text("New shell here  ⌘T").clicked() {
+                self.new_shell();
+            }
+            if ui.small_button("+ claude").on_hover_text("New Claude session here  ⌘E").clicked() {
+                self.new_claude();
+            }
+            let can_fork = self.active_tab().is_some_and(Tab::is_claude);
+            if ui
+                .add_enabled(can_fork, egui::Button::new("fork").small())
+                .on_hover_text("Fork this Claude session into a new tab  ⌘D")
+                .clicked()
+            {
+                self.fork_active();
+            }
+        });
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let resp = ui.interact(rect, ui.scope_id().with("header"), Sense::click_and_drag());
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if resp.double_clicked() {
+            let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        let painter = ui.painter_at(rect);
+        let Some(tab) = self.active_tab() else { return };
+        let mut text = state::tildify(&tab.cwd);
+        if let Some(parent) = tab.forked_from.as_deref() {
+            if parent == "latest" {
+                text.push_str("   ⑂ fork of the latest session");
+            } else {
+                text.push_str(&format!("   ⑂ fork of {}", &parent[..parent.len().min(8)]));
+            }
+        }
+        if let Some(message) = tab.status_message.as_deref().filter(|_| tab.status == Some(AgentStatus::NeedsInput)) {
+            text.push_str(&format!("   ◆ {message}"));
+        }
+        painter.text(
+            rect.left_center() + Vec2::new(PAD + 4.0, 0.0),
+            Align2::LEFT_CENTER,
+            truncate(&text, 140),
+            FontId::proportional(12.0),
+            theme::MUTED,
+        );
+    }
+
+    fn terminal(&mut self, ui: &mut egui::Ui, rect: Rect, events: &[Event]) {
+        let id = ui.scope_id().with("terminal");
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        resp.request_focus();
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+            )
+        });
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, theme::rgb(theme::BG));
+
+        let metrics = match &self.metrics {
+            Some(m) => m.clone(),
+            None => {
+                let m = Metrics::new(ui.ctx(), self.font_size);
+                self.metrics = Some(m.clone());
+                m
+            }
+        };
+        let inner = rect.shrink(PAD);
+        let cols = (inner.width() / metrics.cell_w).floor().max(2.0) as u16;
+        let rows = (inner.height() / metrics.cell_h).floor().max(1.0) as u16;
+        let origin = inner.min;
+        let focused = self.window_focused;
+
+        let Some(active) = self.active else {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "⌘T new shell    ⌘E new Claude",
+                FontId::proportional(14.0),
+                theme::MUTED,
+            );
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active) else { return };
+        tab.session.resize(cols, rows, metrics.cell_w as u16, metrics.cell_h as u16);
+
+        let cell_at = |pos: Pos2| -> (usize, usize, Side) {
+            let x = ((pos.x - origin.x) / metrics.cell_w).max(0.0);
+            let col = (x.floor() as usize).min(cols as usize - 1);
+            let line = (((pos.y - origin.y) / metrics.cell_h).max(0.0).floor() as usize).min(rows as usize - 1);
+            let side = if x.fract() < 0.5 { Side::Left } else { Side::Right };
+            (col, line, side)
+        };
+
+        let mut writes: Vec<Vec<u8>> = Vec::new();
+        let hovered = ui.rect_contains_pointer(rect);
+        {
+            let mut term = tab.session.term.lock();
+            let mode = *term.mode();
+            let shift = ui.input(|i| i.modifiers.shift);
+            let reporting = mode.intersects(TermMode::MOUSE_MODE) && !shift;
+            let display_offset = term.grid().display_offset() as i32;
+            let to_point = |col: usize, line: usize| Point::new(Line(line as i32 - display_offset), Column(col));
+
+            for event in events {
+                match event {
+                    Event::MouseWheel { unit, delta, modifiers, .. } if hovered => {
+                        let lines = match unit {
+                            egui::MouseWheelUnit::Point => delta.y / metrics.cell_h,
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * rows as f32,
+                        };
+                        self.wheel_accum += lines;
+                        let steps = self.wheel_accum.trunc() as i32;
+                        if steps == 0 {
+                            continue;
+                        }
+                        self.wheel_accum -= steps as f32;
+                        if reporting {
+                            let (col, line, _) = cell_at(ui.input(|i| i.pointer.hover_pos()).unwrap_or(origin));
+                            let button = if steps > 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
+                            for _ in 0..steps.abs() {
+                                writes.push(input::encode_mouse(button, true, false, col, line, *modifiers, mode));
+                            }
+                        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+                            let seq: &[u8] = match (steps > 0, mode.contains(TermMode::APP_CURSOR)) {
+                                (true, true) => b"\x1bOA",
+                                (true, false) => b"\x1b[A",
+                                (false, true) => b"\x1bOB",
+                                (false, false) => b"\x1b[B",
+                            };
+                            for _ in 0..steps.abs() {
+                                writes.push(seq.to_vec());
+                            }
+                        } else {
+                            term.scroll_display(Scroll::Delta(steps));
+                        }
+                    }
+                    Event::PointerButton { pos, button, pressed, modifiers } if reporting => {
+                        let button = match button {
+                            PointerButton::Primary => MouseButton::Left,
+                            PointerButton::Middle => MouseButton::Middle,
+                            PointerButton::Secondary => MouseButton::Right,
+                            _ => continue,
+                        };
+                        if *pressed && !rect.contains(*pos) {
+                            continue;
+                        }
+                        if !*pressed && self.mouse_down.is_none() {
+                            continue;
+                        }
+                        let (col, line, _) = cell_at(*pos);
+                        writes.push(input::encode_mouse(button, *pressed, false, col, line, *modifiers, mode));
+                        self.mouse_down = pressed.then_some(button);
+                        self.last_mouse_cell = Some((col, line));
+                    }
+                    Event::PointerMoved(pos)
+                        if reporting && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) =>
+                    {
+                        if let Some(button) = self.mouse_down {
+                            let (col, line, _) = cell_at(*pos);
+                            if self.last_mouse_cell != Some((col, line)) {
+                                self.last_mouse_cell = Some((col, line));
+                                let m = ui.input(|i| i.modifiers);
+                                writes.push(input::encode_mouse(button, true, true, col, line, m, mode));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Selection, when the program isn't taking the mouse.
+            if !reporting {
+                if resp.drag_started_by(PointerButton::Primary)
+                    && let Some(start) = ui.input(|i| i.pointer.press_origin())
+                {
+                    let (col, line, side) = cell_at(start);
+                    term.selection = Some(Selection::new(SelectionType::Simple, to_point(col, line), side));
+                }
+                if resp.dragged_by(PointerButton::Primary)
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let (col, line, side) = cell_at(pos);
+                    if let Some(sel) = term.selection.as_mut() {
+                        sel.update(to_point(col, line), side);
+                    }
+                    // Scroll when dragging past the edges.
+                    if pos.y < inner.min.y {
+                        term.scroll_display(Scroll::Delta(1));
+                    } else if pos.y > inner.max.y {
+                        term.scroll_display(Scroll::Delta(-1));
+                    }
+                }
+                let click_kind = if resp.triple_clicked() {
+                    Some(SelectionType::Lines)
+                } else if resp.double_clicked() {
+                    Some(SelectionType::Semantic)
+                } else {
+                    None
+                };
+                if let (Some(kind), Some(pos)) = (click_kind, resp.interact_pointer_pos()) {
+                    let (col, line, side) = cell_at(pos);
+                    let mut sel = Selection::new(kind, to_point(col, line), side);
+                    sel.update(to_point(col, line), side);
+                    term.selection = Some(sel);
+                } else if resp.clicked() {
+                    term.selection = None;
+                }
+            }
+
+            let frame = render::Frame { painter: &painter, origin, metrics: &metrics, focused };
+            render::paint(&frame, &term);
+
+            // Scrollback position.
+            let history = term.grid().history_size();
+            let offset = term.grid().display_offset();
+            if offset > 0 && history > 0 {
+                let total = history + rows as usize;
+                let h = (rect.height() * rows as f32 / total as f32).max(20.0);
+                let top = rect.min.y + (rect.height() - h) * (1.0 - offset as f32 / history as f32);
+                let bar = Rect::from_min_size(Pos2::new(rect.max.x - 5.0, top), Vec2::new(3.0, h));
+                painter.rect_filled(bar, 2.0, Color32::from_white_alpha(60));
+            }
+        }
+
+        for bytes in writes {
+            tab.session.write(bytes);
+        }
+        if let Some(text) = tab.session.shared.clipboard.lock().unwrap().take() {
+            ui.ctx().copy_text(text);
+        }
+    }
+
+    fn draw_toast(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let Some((message, at)) = &self.toast else { return };
+        let age = at.elapsed().as_secs_f32();
+        if age > 3.0 {
+            self.toast = None;
+            return;
+        }
+        let painter = ui.painter();
+        let font = FontId::proportional(13.0);
+        let galley = painter.layout_no_wrap(message.clone(), font, theme::TEXT);
+        let size = galley.size() + Vec2::new(24.0, 14.0);
+        let rect = Rect::from_center_size(Pos2::new(area.center().x, area.max.y - 40.0), size);
+        painter.rect(rect, 6.0, theme::SIDEBAR_ACTIVE, Stroke::new(1.0, theme::MUTED), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(12.0, 7.0), galley, theme::TEXT);
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let title = match self.active_tab() {
+            Some(tab) => format!("{} — {}", state::folder_name(&tab.group), tab.label()),
+            None => "nu-shell".into(),
+        };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+}
+
+impl eframe::App for App {
+    /// Runs every frame, and keeps running while the window is hidden or
+    /// covered, so agent status, exits and saving don't depend on being seen.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.last_poll.elapsed() >= POLL_EVERY {
+            self.poll();
+            self.last_poll = Instant::now();
+        }
+        if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.save();
+        }
+        if self.snapshot_frames > 0 {
+            self.snapshot_frames -= 1;
+            if self.snapshot_frames == 5 {
+                snapshot::request_screenshot(ctx);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+            }
+        }
+        ctx.request_repaint_after(POLL_EVERY);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.metrics.as_ref().is_some_and(|m| m.ppp != ctx.pixels_per_point()) {
+            self.metrics = None;
+        }
+
+        let events = ui.input(|i| i.events.clone());
+        self.handle_keyboard(&ctx, &events);
+
+        egui::Panel::left("sidebar")
+            .resizable(false)
+            .exact_size(SIDEBAR_WIDTH)
+            .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(8, 6)))
+            .show(ui, |ui| {
+                egui::Panel::bottom("sidebar-footer")
+                    .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(2, 6)))
+                    .show(ui, |ui| self.footer(ui));
+                self.sidebar(ui);
+            });
+
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let full = ui.max_rect();
+            ui.painter().rect_filled(full, 0.0, theme::rgb(theme::BG));
+            let header = Rect::from_min_size(full.min, Vec2::new(full.width(), HEADER_HEIGHT));
+            let body = Rect::from_min_max(Pos2::new(full.min.x, header.max.y), full.max);
+            self.header(ui, header);
+            self.terminal(ui, body, &events);
+            self.draw_toast(ui, body);
+        });
+
+        self.update_window_title(&ctx);
+
+        let busy = self.tabs.iter().any(|t| t.status == Some(AgentStatus::Busy));
+        ctx.request_repaint_after(if busy { Duration::from_millis(120) } else { POLL_EVERY });
+    }
+
+    fn on_exit(&mut self) {
+        self.poll();
+        self.save();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let [r, g, b] = theme::BG;
+        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+    }
+}
+
+fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    if !tab.is_claude() {
+        return ("›".into(), theme::MUTED);
+    }
+    match tab.status {
+        _ if !tab.claude_running && tab.kind == TabKind::Shell => ("✻".into(), theme::MUTED),
+        Some(AgentStatus::Busy) => (SPINNER[(now * 10.0) as usize % SPINNER.len()].into(), theme::BUSY),
+        Some(AgentStatus::NeedsInput) => ("◆".into(), theme::NEEDS_INPUT),
+        Some(AgentStatus::Done) if tab.unseen => ("✓".into(), theme::DONE),
+        Some(AgentStatus::Ended) => ("✻".into(), theme::MUTED),
+        _ => ("✻".into(), theme::CLAUDE),
+    }
+}
+
+fn unseen_color(tab: &Tab) -> Color32 {
+    match tab.status {
+        Some(AgentStatus::NeedsInput) => theme::NEEDS_INPUT,
+        Some(AgentStatus::Done) => theme::DONE,
+        _ => theme::BUSY,
+    }
+}
+
+fn tab_tooltip(tab: &Tab) -> String {
+    let mut lines = vec![state::tildify(&tab.cwd)];
+    if let Some(id) = &tab.claude_session {
+        lines.push(format!("session {id}"));
+    }
+    if let Some(parent) = &tab.forked_from {
+        lines.push(format!("forked from {parent}"));
+    }
+    if let Some(msg) = &tab.status_message {
+        lines.push(msg.clone());
+    }
+    lines.join("\n")
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Hook files from tabs that no longer exist (a crash, or a previous run).
+fn prune_old_hook_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let day = Duration::from_secs(24 * 3600);
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > day);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut mono_fallbacks = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+
+    // Menlo is on every Mac and has a real bold. Elsewhere, egui's built-in
+    // monospace font is used for both.
+    let menlo = std::fs::read("/System/Library/Fonts/Menlo.ttc").ok();
+    let mut bold_family = mono_fallbacks.clone();
+    if let Some(bytes) = menlo {
+        let mut regular = egui::FontData::from_owned(bytes.clone());
+        regular.index = 0;
+        let mut bold = egui::FontData::from_owned(bytes);
+        bold.index = 1;
+        fonts.font_data.insert("menlo".into(), Arc::new(regular));
+        fonts.font_data.insert("menlo-bold".into(), Arc::new(bold));
+        mono_fallbacks.insert(0, "menlo".into());
+        bold_family.insert(0, "menlo".into());
+        bold_family.insert(0, "menlo-bold".into());
+    }
+    // Symbols Claude Code uses that Menlo lacks.
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        fonts.font_data.insert("apple-symbols".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        mono_fallbacks.push("apple-symbols".into());
+        bold_family.push("apple-symbols".into());
+    }
+    fonts.families.insert(FontFamily::Monospace, mono_fallbacks);
+    fonts.families.insert(FontFamily::Name(render::BOLD_FAMILY.into()), bold_family);
+    ctx.set_fonts(fonts);
+}
+
+fn setup_style(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    ctx.global_style_mut(|style| {
+        style.visuals.panel_fill = theme::rgb(theme::BG);
+        style.interaction.selectable_labels = false;
+    });
+}
