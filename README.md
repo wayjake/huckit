@@ -27,7 +27,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘T | New shell in the current tab's folder |
 | ⌘E | New Claude session in the current tab's folder |
 | ⌘D | Fork the current Claude session into a new tab |
-| ⌘P | Show or hide what you asked this Claude session |
+| ⌘P | Show or hide the panel of what you asked this Claude session |
 | ⌘W | Close tab |
 | ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
 | ⌃Tab / ⌃⇧Tab | Next / previous folder |
@@ -70,13 +70,21 @@ tab found through `NU_SHELL_TAB_ID`. The sidebar shows the result:
 Hooks also report the live session ID, which changes on `/clear`, so fork
 always forks what's on screen.
 
-**What you asked.** ⌘P opens a panel listing every prompt you gave the
-active tab's Claude session, in order and with times. It includes messages
-you sent while Claude was mid-turn. They're read from the session transcript:
-entries whose `origin.kind` is `"human"`, so tool results and background-task
-notices are left out. In a fork, the prompts inherited from the parent are
-dimmed above a "forked here" line. Click a prompt to copy it. After `/clear`
-the list starts over, because Claude starts a new session.
+**What you asked.** Each Claude tab in the sidebar has your prompts listed
+under it, one line each: the latest eight, with "⋯ N earlier" for the rest.
+The arrow beside the tab collapses the list to a count. ⌘P opens a wider
+panel with the full text and times. The prompts include messages you sent
+while Claude was mid-turn. They're read from the session transcript: entries
+whose `origin.kind` is `"human"`, so tool results and background-task notices
+are left out. In a fork, the prompts inherited from the parent are dimmed.
+After `/clear` the list starts over, because Claude starts a new session.
+
+Click a prompt, in the sidebar or the panel, to scroll back to where you
+asked it; the row flashes. Right-click copies it. Claude's fullscreen
+renderer keeps the conversation to itself, so nu-shell pages through it with
+PageUp/PageDown until the `❯ prompt` row is on screen. With the classic
+renderer the conversation is in the scrollback, which is searched directly.
+A prompt that `/compact` has folded away can't be found.
 
 **Restore.** Open tabs are saved to
 `~/Library/Application Support/nu-shell/state.json`. Tabs that were running
@@ -96,6 +104,7 @@ about 200 MB for each `claude` process it runs.
 | `src/render.rs` | Paints the grid. Box-drawing characters are drawn as lines |
 | `src/claude.rs` | Claude launch arguments, hook settings, reading hook state |
 | `src/prompts.rs` | Reads your prompts from a session transcript |
+| `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs and folder grouping |
 | `src/app.rs` | Sidebar, shortcuts, the terminal widget |

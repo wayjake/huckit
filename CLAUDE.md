@@ -15,8 +15,13 @@ folders and Claude Code sessions. See README.md for features and the module map.
 
 Screen capture usually isn't available to agents. The app can snapshot itself instead:
 
+The user usually has the installed app open, and it shares that folder. Run a
+test copy with its own folder so the two don't overwrite each other's state
+or pick up each other's requests:
+
 ```sh
-D="$HOME/Library/Application Support/nu-shell"
+D=/tmp/nu-shell-test   # use your scratchpad
+NU_SHELL_DATA_DIR="$D" DISABLE_AUTO_UPDATE=true ./target/debug/nu-shell --claude <scratch repo> &
 touch "$D/snapshot.request"   # picked up on the next poll (≤400 ms)
 # then read $D/snapshot.png (the window) and $D/snapshot.txt (each tab's screen text + state)
 ```
@@ -27,6 +32,7 @@ To drive it, write input to `$D/inject.request`, one event per line. Key names f
 
 ```sh
 printf '%s\n' 'text echo hi' 'key Enter' 'key T cmd' 'key Tab ctrl shift' > "$D/inject.request"
+printf '%s\n' 'click 120 103' 'wheel 700 400 5' > "$D/inject.request"   # logical pixels, as in snapshot.png
 ```
 
 Test in scratch git repos, not the user's projects. Quit with an injected `key Q cmd` rather than `pkill`. That saves state and closes Claude cleanly. A killed Claude falls back to its classic renderer on the next launch. A covered window may need one more frame (a snapshot request) to finish closing.
@@ -41,3 +47,4 @@ Don't run `/model` inside a test session. It saves the choice to the user's `~/.
 - Claude's native binary shows up as a version number in the process name, so detect it by path (`procinfo::is_claude_exe`).
 - Claude writes a fork's transcript only after its first new message, and the copied entries take the fork's `sessionId`. Inherited prompts are found by comparing with the fork time we record (`forked_at`).
 - Hold the `term` lock only briefly. The PTY thread needs it to parse output.
+- The user runs Claude with `"tui": "fullscreen"`: the conversation lives in the alternate screen, not our scrollback. While scrolled up, Claude pins the current prompt on row 0, and its input box (between two `─` rules) also starts with `❯`. To scroll it, PageUp/PageDown move exactly half a screen. Wheel events don't work for this: Claude accelerates a burst of them unpredictably (15 events moved about 88 lines). `--settings '{"tui":"default"}'` starts the classic renderer, for testing the scrollback path.

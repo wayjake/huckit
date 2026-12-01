@@ -20,6 +20,7 @@ use crate::input::{self, MouseButton};
 use crate::procinfo;
 use crate::prompts::{self, PromptLog};
 use crate::render::{self, Metrics};
+use crate::seek;
 use crate::session::{self, Session, SpawnOptions, Waker};
 use crate::snapshot;
 use crate::state::{self, Saved, SavedTab};
@@ -62,6 +63,10 @@ struct Tab {
     /// Something happened while you were looking elsewhere.
     unseen: bool,
     title: Option<String>,
+    /// The sidebar lists this tab's prompts under it.
+    expanded: bool,
+    /// ...all of them, not just the latest few.
+    all_prompts: bool,
 }
 
 impl Tab {
@@ -124,8 +129,41 @@ pub struct App {
     snapshot_frames: u8,
     /// The right-hand list of what you asked the active Claude session.
     show_prompts: bool,
+    /// What each Claude tab was asked, for the sidebar tree and the panel.
     prompt_logs: HashMap<u64, PromptLog>,
+    /// A jump to a prompt in progress (fullscreen Claude scrolls in steps).
+    seek: Option<Seek>,
+    /// The row a jump landed on, highlighted briefly.
+    flash: Option<Flash>,
 }
+
+/// Scrolling fullscreen Claude until a prompt's row shows up.
+struct Seek {
+    tab: u64,
+    keys: Vec<String>,
+    target: usize,
+    going_up: bool,
+    /// Found, and paging once more to bring it up from the bottom half.
+    settling: bool,
+    /// Direction changes so far; a prompt that isn't there anymore (after
+    /// /compact) would otherwise have us bounce forever.
+    turns: u8,
+    steps: u16,
+    /// The screen when we last scrolled, and when.
+    before: Vec<String>,
+    sent_at: Option<Instant>,
+}
+
+struct Flash {
+    tab: u64,
+    /// Grid line: 0 is the top of the screen, negative is scrollback.
+    line: i32,
+    at: Instant,
+}
+
+const FLASH_FOR: Duration = Duration::from_millis(1600);
+/// Prompts listed under a tab before "N earlier" takes over.
+const TREE_LATEST: usize = 8;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> App {
@@ -173,6 +211,8 @@ impl App {
             snapshot_frames: 0,
             show_prompts: false,
             prompt_logs: HashMap::new(),
+            seek: None,
+            flash: None,
         };
 
         app.restore(state::load());
@@ -214,6 +254,7 @@ impl App {
                 && let Some(t) = self.tab_mut(id)
             {
                 t.forked_from = tab.forked_from.clone();
+                t.expanded = tab.expanded;
                 // A re-fork gets a fresh time from spawn; a resumed fork keeps its own.
                 if !refork {
                     t.forked_at = tab.forked_at.clone();
@@ -287,6 +328,8 @@ impl App {
             status_message: None,
             unseen: false,
             title: None,
+            expanded: true,
+            all_prompts: false,
         });
         if !self.folder_order.contains(&group) {
             self.folder_order.push(group);
@@ -565,6 +608,7 @@ impl App {
                 transcript: t.transcript.clone(),
                 forked_from: t.forked_from.clone(),
                 forked_at: t.forked_at.clone(),
+                expanded: t.expanded,
             })
             .collect();
         let active = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
@@ -650,6 +694,10 @@ impl App {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, events: &[Event]) {
+        // Typing takes over from a jump still scrolling.
+        if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_))) {
+            self.seek = None;
+        }
         let mode = self.active_tab().map(|t| *t.session.term.lock().mode()).unwrap_or(TermMode::empty());
         // Option+key is sent as Meta, so drop the composed character macOS
         // also reports for it.
@@ -698,6 +746,10 @@ impl App {
         let mut folder_clicked: Option<PathBuf> = None;
         let mut close: Option<u64> = None;
         let mut fork: Option<u64> = None;
+        let mut toggle: Option<u64> = None;
+        let mut show_all: Option<u64> = None;
+        let mut jump: Option<(u64, usize)> = None;
+        let mut copy: Option<String> = None;
         let active_group = self.active_tab().map(|t| t.group.clone());
         let width = ui.available_width();
 
@@ -761,10 +813,87 @@ impl App {
                     if tab.unseen {
                         painter.circle_filled(rect.right_center() - Vec2::new(12.0, 0.0), 3.5, unseen_color(tab));
                     }
+                    let log = self.prompt_logs.get(&id).filter(|l| !l.prompts.is_empty());
+                    if let Some(log) = log {
+                        draw_disclosure(painter, rect.left_center() + Vec2::new(9.0, 0.0), tab.expanded);
+                        if !tab.expanded {
+                            painter.text(
+                                rect.right_center() - Vec2::new(if tab.unseen { 24.0 } else { 10.0 }, 0.0),
+                                Align2::RIGHT_CENTER,
+                                log.prompts.len().to_string(),
+                                FontId::proportional(10.5),
+                                theme::MUTED,
+                            );
+                        }
+                    }
 
                     let resp = resp.on_hover_text(tab_tooltip(tab));
                     if resp.clicked() {
-                        clicked = Some(id);
+                        let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < rect.left() + 16.0);
+                        if on_arrow && log.is_some() {
+                            toggle = Some(id);
+                        } else {
+                            clicked = Some(id);
+                        }
+                    }
+                    if let Some(log) = log.filter(|_| tab.expanded) {
+                        let forked_at = tab.forked_at.as_deref();
+                        let total = log.prompts.len();
+                        let from = if tab.all_prompts { 0 } else { total.saturating_sub(TREE_LATEST) };
+                        if from > 0 {
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
+                            let color = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                            ui.painter().text(
+                                r.left_center() + Vec2::new(34.0, 0.0),
+                                Align2::LEFT_CENTER,
+                                format!("⋯ {from} earlier"),
+                                FontId::proportional(11.0),
+                                color,
+                            );
+                            if resp.clicked() {
+                                show_all = Some(id);
+                            }
+                        }
+                        for (i, prompt) in log.prompts.iter().enumerate().skip(from) {
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::click());
+                            let painter = ui.painter();
+                            if resp.hovered() {
+                                painter.rect_filled(r, 4.0, theme::SIDEBAR_HOVER);
+                            }
+                            // Tree guide under the status icon.
+                            let x = r.left() + 22.0;
+                            let last = i + 1 == total;
+                            let bottom = if last { r.center().y } else { r.bottom() };
+                            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, bottom)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+                            painter.line_segment([Pos2::new(x, r.center().y), Pos2::new(x + 6.0, r.center().y)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+                            let inherited = is_inherited(prompt, forked_at);
+                            let color = match (resp.hovered(), inherited) {
+                                (true, _) => theme::TEXT,
+                                (false, true) => Color32::from_gray(0x60),
+                                (false, false) => Color32::from_gray(0x9a),
+                            };
+                            let first_line = prompt.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                            let mut job = egui::text::LayoutJob::single_section(
+                                first_line.split_whitespace().collect::<Vec<_>>().join(" "),
+                                egui::TextFormat::simple(FontId::proportional(11.5), color),
+                            );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(width - 34.0 - 8.0);
+                            let galley = painter.layout_job(job);
+                            let pos = Pos2::new(r.left() + 34.0, r.center().y - galley.size().y / 2.0);
+                            painter.galley(pos, galley, color);
+
+                            let when = prompt.timestamp.as_deref().and_then(prompts::format_time).unwrap_or_default();
+                            let resp = resp.on_hover_text(format!("{}\n\n{when}{}  ·  click to jump there", truncate(&prompt.text, 400), if inherited { "  ·  from before the fork" } else { "" }));
+                            if resp.clicked() {
+                                jump = Some((id, i));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Copy prompt").clicked() {
+                                    copy = Some(prompt.text.clone());
+                                }
+                            });
+                        }
+                        ui.add_space(2.0);
                     }
                     let is_claude = tab.is_claude();
                     resp.context_menu(|ui| {
@@ -782,6 +911,21 @@ impl App {
 
         if let Some(folder) = folder_clicked {
             self.activate_folder(&folder);
+        }
+        if let Some(tab) = toggle.and_then(|id| self.tab_mut(id)) {
+            tab.expanded = !tab.expanded;
+            tab.all_prompts = false;
+            self.mark_dirty();
+        }
+        if let Some(tab) = show_all.and_then(|id| self.tab_mut(id)) {
+            tab.all_prompts = true;
+        }
+        if let Some((id, index)) = jump {
+            self.jump_to_prompt(id, index);
+        }
+        if let Some(text) = copy {
+            ui.ctx().copy_text(text);
+            self.toast("Copied prompt".into());
         }
         if let Some(id) = clicked {
             self.activate(id);
@@ -853,23 +997,156 @@ impl App {
         if tab.claude_running { prompts::latest_transcript(&tab.cwd) } else { None }
     }
 
+    /// Reads what's new in every Claude tab's transcript. Each log keeps its
+    /// place in the file, so this only parses lines added since last time.
     fn refresh_prompts(&mut self) {
-        if !self.show_prompts {
+        let sources: Vec<(u64, PathBuf, String)> = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_claude())
+            .filter_map(|t| Self::prompt_source(t).map(|(path, session)| (t.id, path, session)))
+            .collect();
+        let mut logs = HashMap::new();
+        for (id, path, session) in sources {
+            let mut log = match self.prompt_logs.remove(&id) {
+                Some(log) if log.path == path => log,
+                _ => PromptLog::new(path, session),
+            };
+            log.refresh();
+            logs.insert(id, log);
+        }
+        self.prompt_logs = logs;
+    }
+
+    /// Scroll a tab back to where you asked its `index`th prompt.
+    fn jump_to_prompt(&mut self, id: u64, index: usize) {
+        if self.active != Some(id) {
+            self.activate(id);
+        }
+        self.seek = None;
+        let (Some(tab), Some(log)) = (self.tab(id), self.prompt_logs.get(&id)) else { return };
+        let cols = tab.session.size().0 as usize;
+        let keys: Vec<String> = log.prompts.iter().map(|p| seek::key(&p.text, cols)).collect();
+        if keys.get(index).is_none_or(|k| k.is_empty()) {
+            self.toast("Nothing to look for in that prompt".into());
             return;
         }
-        let Some(tab) = self.active_tab() else { return };
-        let id = tab.id;
-        let Some((path, session)) = Self::prompt_source(tab) else {
-            self.prompt_logs.remove(&id);
+        let mode = *tab.session.term.lock().mode();
+
+        if !mode.contains(TermMode::ALT_SCREEN) {
+            // Claude's classic renderer leaves the conversation in our
+            // scrollback, so search it directly.
+            let (first, rows) = tab.session.rows(true);
+            let end = seek::content_end(&rows);
+            let hits: Vec<usize> = rows[..end]
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| seek::prompt_row(r).is_some_and(|t| seek::row_matches(&t, &keys[index])))
+                .map(|(i, _)| i)
+                .collect();
+            // Asked the same thing twice? Count matches from the bottom.
+            let later_same = keys[index + 1..].iter().filter(|k| **k == keys[index]).count();
+            let Some(&hit) = hits.iter().rev().nth(later_same).or(hits.first()) else {
+                self.toast("That prompt isn't in the scrollback anymore".into());
+                return;
+            };
+            let line = first + hit as i32;
+            {
+                let mut term = tab.session.term.lock();
+                let history = term.grid().history_size() as i32;
+                let current = term.grid().display_offset() as i32;
+                // Two rows of context above it.
+                let want = (2 - line).clamp(0, history);
+                term.scroll_display(Scroll::Delta(want - current));
+            }
+            self.flash = Some(Flash { tab: id, line, at: Instant::now() });
+            return;
+        }
+        self.seek = Some(Seek {
+            tab: id,
+            keys,
+            target: index,
+            going_up: true,
+            settling: false,
+            turns: 0,
+            steps: 0,
+            before: Vec::new(),
+            sent_at: None,
+        });
+    }
+
+    /// One step of a fullscreen jump: look at the screen, then page Claude's
+    /// view and wait for it to redraw. PageUp/PageDown move it half a screen,
+    /// so a step never skips past a prompt. (Wheel events don't work for
+    /// this: Claude speeds up a burst of them by an unpredictable amount.)
+    fn step_seek(&mut self, ctx: &egui::Context) {
+        let Some(seek) = self.seek.as_mut() else { return };
+        ctx.request_repaint_after(Duration::from_millis(16));
+        let Some(tab) = self.tabs.iter().find(|t| t.id == seek.tab).filter(|t| self.active == Some(t.id)) else {
+            self.seek = None;
             return;
         };
-        let log = self.prompt_logs.entry(id).or_insert_with(|| PromptLog::new(path.clone(), session.clone()));
-        if log.path != path {
-            *log = PromptLog::new(path, session);
+        let (_, rows) = tab.session.rows(false);
+        let mut stuck = false;
+        if let Some(sent) = seek.sent_at {
+            let waited = sent.elapsed();
+            if waited < Duration::from_millis(30) {
+                return;
+            }
+            if rows == seek.before {
+                if waited < Duration::from_millis(250) {
+                    return;
+                }
+                // It didn't move: we're at the top or bottom.
+                stuck = true;
+            }
         }
-        log.refresh();
-        let live: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-        self.prompt_logs.retain(|id, _| live.contains(id));
+        let mode = *tab.session.term.lock().mode();
+        if !mode.contains(TermMode::ALT_SCREEN) {
+            self.seek = None;
+            return;
+        }
+        let end = seek::content_end(&rows);
+        let down = match seek::look(&rows, &seek.keys, seek.target) {
+            // Found it. One more page down if that brings it nearer the top.
+            seek::Step::Found(row) if row > end / 2 && !stuck && !seek.settling => {
+                seek.settling = true;
+                true
+            }
+            seek::Step::Found(row) => {
+                self.flash = Some(Flash { tab: seek.tab, line: row as i32, at: Instant::now() });
+                self.seek = None;
+                return;
+            }
+            step => {
+                let up = match step {
+                    seek::Step::Up => true,
+                    seek::Step::Down => false,
+                    _ if stuck => !seek.going_up,
+                    _ => seek.going_up,
+                };
+                // The first look only picks a direction.
+                if up != seek.going_up && seek.steps > 0 {
+                    seek.turns += 1;
+                }
+                // Stuck at an end with the prompt still beyond it: it's gone.
+                let blocked = stuck && up == seek.going_up;
+                if blocked || seek.turns > 3 || (stuck && seek.turns > 1) || seek.steps > 2000 {
+                    self.seek = None;
+                    self.toast("Couldn't find that prompt on screen. /compact may have folded it away".into());
+                    return;
+                }
+                seek.going_up = up;
+                !up
+            }
+        };
+        let key = if down { Key::PageDown } else { Key::PageUp };
+        if let Some(bytes) = input::encode_key(key, Modifiers::NONE, mode) {
+            tab.session.write(bytes);
+        }
+        seek.before = rows;
+        seek.sent_at = Some(Instant::now());
+        seek.steps += 1;
     }
 
     fn prompts_panel(&mut self, ui: &mut egui::Ui) {
@@ -877,10 +1154,7 @@ impl App {
         let tab = self.active_tab();
         let forked_at = tab.and_then(|t| t.forked_at.clone());
         let log = self.active.and_then(|id| self.prompt_logs.get(&id));
-        let inherited = |p: &prompts::Prompt| {
-            p.inherited
-                || forked_at.as_deref().is_some_and(|f| p.timestamp.as_deref().is_some_and(|t| t < f))
-        };
+        let inherited = |p: &prompts::Prompt| is_inherited(p, forked_at.as_deref());
         let count = log.map_or(0, |l| l.prompts.len());
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("You asked").strong().color(theme::TEXT));
@@ -902,6 +1176,7 @@ impl App {
         }
 
         let mut copied: Option<String> = None;
+        let mut jump: Option<usize> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let last_inherited = log.prompts.iter().rposition(&inherited);
             for (i, prompt) in log.prompts.iter().enumerate() {
@@ -927,9 +1202,15 @@ impl App {
                 if resp.hovered() {
                     ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(1.0, theme::SIDEBAR_ACTIVE), egui::StrokeKind::Inside);
                 }
-                if resp.on_hover_text("Click to copy").clicked() {
-                    copied = Some(prompt.text.clone());
+                let resp = resp.on_hover_text("Click to jump there  ·  right-click to copy");
+                if resp.clicked() {
+                    jump = Some(i);
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Copy prompt").clicked() {
+                        copied = Some(prompt.text.clone());
+                    }
+                });
                 if Some(i) == last_inherited && i + 1 < log.prompts.len() {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("↳ forked here").color(theme::CLAUDE).small());
@@ -940,6 +1221,9 @@ impl App {
         if let Some(text) = copied {
             ui.ctx().copy_text(text);
             self.toast("Copied prompt".into());
+        }
+        if let (Some(i), Some(id)) = (jump, self.active) {
+            self.jump_to_prompt(id, i);
         }
     }
 
@@ -1142,6 +1426,28 @@ impl App {
             let frame = render::Frame { painter: &painter, origin, metrics: &metrics, focused };
             render::paint(&frame, &term);
 
+            // Where a jump to a prompt landed.
+            if let Some(flash) = self.flash.as_ref().filter(|f| f.tab == active) {
+                let age = flash.at.elapsed();
+                let row = flash.line + display_offset;
+                if age < FLASH_FOR && (0..rows as i32).contains(&row) {
+                    let fade = 1.0 - age.as_secs_f32() / FLASH_FOR.as_secs_f32();
+                    let top = origin.y + row as f32 * metrics.cell_h;
+                    let band = Rect::from_min_size(
+                        Pos2::new(rect.min.x, top),
+                        Vec2::new(rect.width(), metrics.cell_h),
+                    );
+                    let [r, g, b, _] = theme::CLAUDE.to_array();
+                    painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(r, g, b, (60.0 * fade) as u8));
+                    painter.rect_filled(
+                        Rect::from_min_size(band.min, Vec2::new(3.0, band.height())),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(r, g, b, (255.0 * fade) as u8),
+                    );
+                    ui.ctx().request_repaint();
+                }
+            }
+
             // Scrollback position.
             let history = term.grid().history_size();
             let offset = term.grid().display_offset();
@@ -1200,6 +1506,7 @@ impl eframe::App for App {
             self.refresh_prompts();
             self.last_poll = Instant::now();
         }
+        self.step_seek(ctx);
         if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
             self.save();
         }
@@ -1281,6 +1588,21 @@ impl eframe::App for App {
         let [r, g, b] = theme::BG;
         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
     }
+}
+
+/// Asked before the fork, so it came with the parent's conversation.
+fn is_inherited(p: &prompts::Prompt, forked_at: Option<&str>) -> bool {
+    p.inherited || forked_at.is_some_and(|f| p.timestamp.as_deref().is_some_and(|t| t < f))
+}
+
+/// A small triangle: pointing right when collapsed, down when open.
+fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool) {
+    let points = if open {
+        vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(3.5, -2.0), c + Vec2::new(0.0, 2.5)]
+    } else {
+        vec![c + Vec2::new(-2.0, -3.5), c + Vec2::new(2.5, 0.0), c + Vec2::new(-2.0, 3.5)]
+    };
+    painter.add(egui::Shape::convex_polygon(points, theme::MUTED, Stroke::NONE));
 }
 
 fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {

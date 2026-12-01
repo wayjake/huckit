@@ -27,9 +27,21 @@ pub struct SavedTab {
     /// When the fork was made; earlier prompts came from the parent.
     #[serde(default)]
     pub forked_at: Option<String>,
+    /// Whether the sidebar lists this tab's prompts under it.
+    #[serde(default = "yes")]
+    pub expanded: bool,
 }
 
+fn yes() -> bool {
+    true
+}
+
+/// Where state, hook files and debug snapshots live. `NU_SHELL_DATA_DIR`
+/// moves it, so a test copy can run beside the one you're using.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NU_SHELL_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/nu-shell")

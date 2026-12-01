@@ -16,6 +16,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{self, Term};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Rgb;
@@ -254,6 +255,26 @@ impl Session {
         out
     }
 
+    /// Rows as plain text, from the oldest scrollback line when
+    /// `with_history`, else just the screen. Returns the grid line number of
+    /// the first row (negative lines are scrollback).
+    pub fn rows(&self, with_history: bool) -> (i32, Vec<String>) {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let first = if with_history { -(grid.history_size() as i32) } else { 0 };
+        let rows = (first..grid.screen_lines() as i32)
+            .map(|line| {
+                let row = &grid[Line(line)];
+                let text: String = (0..grid.columns())
+                    .map(|c| &row[Column(c)])
+                    .filter(|cell| !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
+                    .map(|cell| cell.c)
+                    .collect();
+                text.trim_end().to_string()
+            })
+            .collect();
+        (first, rows)
+    }
 }
 
 impl Drop for Session {

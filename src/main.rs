@@ -4,6 +4,7 @@ mod input;
 mod procinfo;
 mod prompts;
 mod render;
+mod seek;
 mod session;
 mod snapshot;
 mod state;
