@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct Saved {
     pub tabs: Vec<SavedTab>,
     pub active: Option<usize>,
+    #[serde(default)]
+    pub show_prompts: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -22,6 +24,9 @@ pub struct SavedTab {
     pub transcript: Option<PathBuf>,
     #[serde(default)]
     pub forked_from: Option<String>,
+    /// When the fork was made; earlier prompts came from the parent.
+    #[serde(default)]
+    pub forked_at: Option<String>,
 }
 
 pub fn data_dir() -> PathBuf {

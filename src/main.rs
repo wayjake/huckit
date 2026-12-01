@@ -2,6 +2,7 @@ mod app;
 mod claude;
 mod input;
 mod procinfo;
+mod prompts;
 mod render;
 mod session;
 mod snapshot;

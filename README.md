@@ -4,7 +4,15 @@ A macOS terminal built for running many Claude Code sessions at once. Tabs are
 grouped by the project folder they're in, and Claude sessions can be forked
 into a new tab with one key.
 
-## Run it
+## Install
+
+```sh
+scripts/install-app.sh      # builds and installs /Applications/nu-shell.app
+```
+
+Quit nu-shell before reinstalling. Set `APP_DIR=~/Applications` to install somewhere else.
+
+## Run from source
 
 ```sh
 cargo run --release                     # restores your last tabs
@@ -19,6 +27,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘T | New shell in the current tab's folder |
 | ⌘E | New Claude session in the current tab's folder |
 | ⌘D | Fork the current Claude session into a new tab |
+| ⌘P | Show or hide what you asked this Claude session |
 | ⌘W | Close tab |
 | ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
 | ⌃Tab / ⌃⇧Tab | Next / previous folder |
@@ -61,6 +70,14 @@ tab found through `NU_SHELL_TAB_ID`. The sidebar shows the result:
 Hooks also report the live session ID, which changes on `/clear`, so fork
 always forks what's on screen.
 
+**What you asked.** ⌘P opens a panel listing every prompt you gave the
+active tab's Claude session, in order and with times. It includes messages
+you sent while Claude was mid-turn. They're read from the session transcript:
+entries whose `origin.kind` is `"human"`, so tool results and background-task
+notices are left out. In a fork, the prompts inherited from the parent are
+dimmed above a "forked here" line. Click a prompt to copy it. After `/clear`
+the list starts over, because Claude starts a new session.
+
 **Restore.** Open tabs are saved to
 `~/Library/Application Support/nu-shell/state.json`. Tabs that were running
 Claude come back with `claude --resume <id>`.
@@ -78,6 +95,7 @@ about 200 MB for each `claude` process it runs.
 | `src/input.rs` | Keys, paste and mouse to escape sequences |
 | `src/render.rs` | Paints the grid. Box-drawing characters are drawn as lines |
 | `src/claude.rs` | Claude launch arguments, hook settings, reading hook state |
+| `src/prompts.rs` | Reads your prompts from a session transcript |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs and folder grouping |
 | `src/app.rs` | Sidebar, shortcuts, the terminal widget |

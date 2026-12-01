@@ -123,8 +123,24 @@ pub struct Session {
     rows: u16,
 }
 
+/// `$SHELL`, or the login shell from the user database when an app launched
+/// from Finder doesn't have one.
 pub fn user_shell() -> String {
-    std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into())
+    if let Ok(shell) = std::env::var("SHELL")
+        && !shell.is_empty()
+    {
+        return shell;
+    }
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_shell.is_null() {
+            let shell = std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned();
+            if !shell.is_empty() {
+                return shell;
+            }
+        }
+    }
+    "/bin/zsh".into()
 }
 
 /// Run `command` through the user's login shell, so PATH and the rest of
@@ -144,6 +160,7 @@ impl Session {
         let (program, args) = opts.program.unwrap_or_else(|| login_shell(None));
 
         let mut env = opts.env;
+        env.insert("SHELL".into(), user_shell());
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "nu-shell".into());

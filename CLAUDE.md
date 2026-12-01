@@ -7,6 +7,8 @@ folders and Claude Code sessions. See README.md for features and the module map.
 
 - `cargo build --release`: a cold build takes about 40 s and an incremental one about 7 s. Dependencies are optimized even in dev builds (see `Cargo.toml`), so `cargo run` is usable too.
 - `cargo test`: unit tests plus headless PTY tests in `src/session.rs`. These tests spawn `/bin/zsh -f`.
+- `scripts/install-app.sh`: builds and installs `/Applications/nu-shell.app`, with an ad-hoc signature. The icon is drawn by `scripts/make-icon.py` and committed as `assets/AppIcon.icns`.
+- `NU_SHELL_TEST_TRANSCRIPT=<jsonl> cargo test real_transcript -- --nocapture` prints the prompts the ⌘P panel would show for a real session.
 - `target/` must stay out of Syncthing. `~/Work/.stignore` has a `nu-shell/target` line for it.
 
 ## Seeing the running app
@@ -37,4 +39,5 @@ Don't run `/model` inside a test session. It saves the choice to the user's `~/.
 - Live app state is in `~/Library/Application Support/nu-shell/` (`state.json`, `hooks/`). Tests and experiments that write there should clean up afterwards.
 - `App::logic` runs even while the window is hidden, and `App::ui` doesn't. Polling, saving and snapshots therefore live in `logic`.
 - Claude's native binary shows up as a version number in the process name, so detect it by path (`procinfo::is_claude_exe`).
+- Claude writes a fork's transcript only after its first new message, and the copied entries take the fork's `sessionId`. Inherited prompts are found by comparing with the fork time we record (`forked_at`).
 - Hold the `term` lock only briefly. The PTY thread needs it to parse output.

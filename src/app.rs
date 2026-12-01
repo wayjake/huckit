@@ -18,6 +18,7 @@ use eframe::egui::{
 use crate::claude::{self, AgentStatus, ClaudeLaunch};
 use crate::input::{self, MouseButton};
 use crate::procinfo;
+use crate::prompts::{self, PromptLog};
 use crate::render::{self, Metrics};
 use crate::session::{self, Session, SpawnOptions, Waker};
 use crate::snapshot;
@@ -25,6 +26,7 @@ use crate::state::{self, Saved, SavedTab};
 use crate::theme;
 
 const SIDEBAR_WIDTH: f32 = 236.0;
+const PROMPTS_WIDTH: f32 = 320.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const PAD: f32 = 8.0;
 const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -48,6 +50,9 @@ struct Tab {
     claude_session: Option<String>,
     transcript: Option<PathBuf>,
     forked_from: Option<String>,
+    /// When we forked it (transcript timestamp format). Prompts before this
+    /// were inherited from the parent.
+    forked_at: Option<String>,
     /// What's in the foreground right now, e.g. "zsh", "claude", "npm".
     foreground: String,
     claude_running: bool,
@@ -117,6 +122,9 @@ pub struct App {
     last_mouse_cell: Option<(usize, usize)>,
     /// Frames left to keep painting while a snapshot is pending.
     snapshot_frames: u8,
+    /// The right-hand list of what you asked the active Claude session.
+    show_prompts: bool,
+    prompt_logs: HashMap<u64, PromptLog>,
 }
 
 impl App {
@@ -163,6 +171,8 @@ impl App {
             mouse_down: None,
             last_mouse_cell: None,
             snapshot_frames: 0,
+            show_prompts: false,
+            prompt_logs: HashMap::new(),
         };
 
         app.restore(state::load());
@@ -180,24 +190,34 @@ impl App {
     // ---- tabs ------------------------------------------------------------
 
     fn restore(&mut self, saved: Saved) {
+        self.show_prompts = saved.show_prompts;
         let mut ids = Vec::new();
         for tab in saved.tabs {
             if !tab.cwd.is_dir() {
                 continue;
             }
-            let resumable = tab.claude_session.as_ref().filter(|id| {
-                let transcript = tab.transcript.clone().or_else(|| claude::transcript_path(&tab.cwd, id));
-                transcript.is_some_and(|t| t.exists())
-            });
-            let launch = match resumable {
-                Some(id) => Launch::Claude(ClaudeLaunch::Resume { session: id.clone() }),
-                None => Launch::Shell,
+            let has_transcript = |id: &str| {
+                let recorded = tab.transcript.clone().filter(|t| t.file_stem().is_some_and(|s| s == id));
+                recorded.or_else(|| claude::transcript_path(&tab.cwd, id)).is_some_and(|t| t.exists())
+            };
+            let parent = tab.forked_from.clone().filter(|p| p != "latest" && has_transcript(p));
+            let refork = tab.claude_session.as_deref().is_some_and(|id| !has_transcript(id)) && parent.is_some();
+            let launch = match &tab.claude_session {
+                Some(id) if has_transcript(id) => Launch::Claude(ClaudeLaunch::Resume { session: id.clone() }),
+                // A fork nobody typed into yet has no transcript of its own.
+                // Fork the parent again.
+                Some(_) if parent.is_some() => Launch::Claude(ClaudeLaunch::Fork { parent }),
+                _ => Launch::Shell,
             };
             let id = self.spawn(tab.cwd.clone(), launch);
             if let Some(id) = id
                 && let Some(t) = self.tab_mut(id)
             {
                 t.forked_from = tab.forked_from.clone();
+                // A re-fork gets a fresh time from spawn; a resumed fork keeps its own.
+                if !refork {
+                    t.forked_at = tab.forked_at.clone();
+                }
             }
             ids.push(id);
         }
@@ -258,6 +278,7 @@ impl App {
             group: group.clone(),
             claude_session,
             transcript: None,
+            forked_at: forked_from.is_some().then(prompts::iso_now),
             forked_from,
             foreground: procinfo::short_name(&session::user_shell()),
             claude_running: kind == TabKind::Claude,
@@ -310,6 +331,7 @@ impl App {
             }
         }
         if previous != Some(id) {
+            self.refresh_prompts();
             self.send_focus(previous, false);
             self.send_focus(Some(id), true);
             self.mark_dirty();
@@ -542,10 +564,11 @@ impl App {
                 .flatten(),
                 transcript: t.transcript.clone(),
                 forked_from: t.forked_from.clone(),
+                forked_at: t.forked_at.clone(),
             })
             .collect();
         let active = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        state::save(&Saved { tabs, active });
+        state::save(&Saved { tabs, active, show_prompts: self.show_prompts });
         self.dirty_since = None;
     }
 
@@ -569,6 +592,7 @@ impl App {
             Key::T => self.new_shell(),
             Key::E => self.new_claude(),
             Key::D => self.fork_active(),
+            Key::P => self.toggle_prompts(),
             Key::W => {
                 if let Some(id) = self.active {
                     self.close(id);
@@ -772,7 +796,7 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.small_button("+ shell").on_hover_text("New shell here  ⌘T").clicked() {
                 self.new_shell();
@@ -788,7 +812,135 @@ impl App {
             {
                 self.fork_active();
             }
+            if ui
+                .add(egui::Button::new("prompts").small().selected(self.show_prompts))
+                .on_hover_text("What you asked this Claude session  ⌘P")
+                .clicked()
+            {
+                self.toggle_prompts();
+            }
         });
+    }
+
+    // ---- prompt history ----------------------------------------------------
+
+    fn toggle_prompts(&mut self) {
+        self.show_prompts = !self.show_prompts;
+        self.refresh_prompts();
+        self.mark_dirty();
+    }
+
+    /// Where the active tab's Claude keeps its transcript.
+    fn prompt_source(tab: &Tab) -> Option<(PathBuf, String)> {
+        if let Some(id) = &tab.claude_session {
+            let path = tab
+                .transcript
+                .clone()
+                .filter(|t| t.file_stem().is_some_and(|s| s.to_string_lossy() == *id))
+                .or_else(|| claude::transcript_path(&tab.cwd, id))?;
+            // A fork's transcript only appears with its first new message.
+            // Until then everything it knows is the parent's.
+            if !path.exists()
+                && let Some(parent) = tab.forked_from.as_deref().filter(|p| *p != "latest")
+                && let Some(parent_path) = claude::transcript_path(&tab.cwd, parent)
+            {
+                return Some((parent_path, id.clone()));
+            }
+            return Some((path, id.clone()));
+        }
+        // A hand-started claude never told us its session; assume the most
+        // recently active one in this folder.
+        if tab.claude_running { prompts::latest_transcript(&tab.cwd) } else { None }
+    }
+
+    fn refresh_prompts(&mut self) {
+        if !self.show_prompts {
+            return;
+        }
+        let Some(tab) = self.active_tab() else { return };
+        let id = tab.id;
+        let Some((path, session)) = Self::prompt_source(tab) else {
+            self.prompt_logs.remove(&id);
+            return;
+        };
+        let log = self.prompt_logs.entry(id).or_insert_with(|| PromptLog::new(path.clone(), session.clone()));
+        if log.path != path {
+            *log = PromptLog::new(path, session);
+        }
+        log.refresh();
+        let live: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.prompt_logs.retain(|id, _| live.contains(id));
+    }
+
+    fn prompts_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(HEADER_HEIGHT - 6.0);
+        let tab = self.active_tab();
+        let forked_at = tab.and_then(|t| t.forked_at.clone());
+        let log = self.active.and_then(|id| self.prompt_logs.get(&id));
+        let inherited = |p: &prompts::Prompt| {
+            p.inherited
+                || forked_at.as_deref().is_some_and(|f| p.timestamp.as_deref().is_some_and(|t| t < f))
+        };
+        let count = log.map_or(0, |l| l.prompts.len());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("You asked").strong().color(theme::TEXT));
+            ui.label(egui::RichText::new(count.to_string()).color(theme::MUTED));
+        });
+        ui.add_space(6.0);
+
+        let Some(log) = log else {
+            let why = match tab {
+                Some(t) if t.is_claude() => "Nothing yet.",
+                _ => "This tab isn't running Claude.",
+            };
+            ui.label(egui::RichText::new(why).color(theme::MUTED));
+            return;
+        };
+        if log.prompts.is_empty() {
+            ui.label(egui::RichText::new("Nothing yet.").color(theme::MUTED));
+            return;
+        }
+
+        let mut copied: Option<String> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            let last_inherited = log.prompts.iter().rposition(&inherited);
+            for (i, prompt) in log.prompts.iter().enumerate() {
+                let color = if inherited(prompt) { theme::MUTED } else { theme::TEXT };
+                let shown = truncate(&prompt.text, 600);
+                let resp = egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .corner_radius(4.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("{}", i + 1)).color(theme::MUTED).small());
+                            if let Some(time) = prompt.timestamp.as_deref().and_then(prompts::format_time) {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(time).color(theme::MUTED).small());
+                                });
+                            }
+                        });
+                        ui.add(egui::Label::new(egui::RichText::new(shown).color(color)).wrap().selectable(false));
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(1.0, theme::SIDEBAR_ACTIVE), egui::StrokeKind::Inside);
+                }
+                if resp.on_hover_text("Click to copy").clicked() {
+                    copied = Some(prompt.text.clone());
+                }
+                if Some(i) == last_inherited && i + 1 < log.prompts.len() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("↳ forked here").color(theme::CLAUDE).small());
+                    });
+                }
+            }
+        });
+        if let Some(text) = copied {
+            ui.ctx().copy_text(text);
+            self.toast("Copied prompt".into());
+        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -1045,6 +1197,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.last_poll.elapsed() >= POLL_EVERY {
             self.poll();
+            self.refresh_prompts();
             self.last_poll = Instant::now();
         }
         if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
@@ -1091,6 +1244,14 @@ impl eframe::App for App {
                     .show(ui, |ui| self.footer(ui));
                 self.sidebar(ui);
             });
+
+        if self.show_prompts {
+            egui::Panel::right("prompts")
+                .resizable(false)
+                .exact_size(PROMPTS_WIDTH)
+                .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(10, 6)))
+                .show(ui, |ui| self.prompts_panel(ui));
+        }
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let full = ui.max_rect();
