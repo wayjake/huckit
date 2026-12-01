@@ -7,7 +7,8 @@ folders and Claude Code sessions. See README.md for features and the module map.
 
 - `cargo build --release`: a cold build takes about 40 s and an incremental one about 7 s. Dependencies are optimized even in dev builds (see `Cargo.toml`), so `cargo run` is usable too.
 - `cargo test`: unit tests plus headless PTY tests in `src/session.rs`. These tests spawn `/bin/zsh -f`.
-- `scripts/install-app.sh`: builds and installs `/Applications/nu-shell.app`, with an ad-hoc signature. The icon is drawn by `scripts/make-icon.py` and committed as `assets/AppIcon.icns`.
+- `scripts/install-app.sh`: builds and installs `/Applications/nu-shell.app`, with an ad-hoc signature. The icon is drawn by `scripts/make-icon.py` and committed as `assets/AppIcon.icns`. Both this and the release use `scripts/bundle-app.sh`.
+- `scripts/make-dmg.sh`: the arm64 release image, `target/release-dist/nu-shell-<version>-arm64.dmg`. The window art comes from `scripts/make-dmg-background.swift` (committed as `assets/dmg-background.tiff`) and the Finder layout from `scripts/dmg-settings.py` (dmgbuild, no Finder needed). The build is not notarized. Keep the version in `Cargo.toml` in step with the GitHub release tag.
 - `NU_SHELL_TEST_TRANSCRIPT=<jsonl> cargo test real_transcript -- --nocapture` prints the prompts the ⌘P panel would show for a real session.
 - `target/` must stay out of Syncthing. `~/Work/.stignore` has a `nu-shell/target` line for it.
 

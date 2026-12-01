@@ -4,13 +4,35 @@ A macOS terminal built for running many Claude Code sessions at once. Tabs are
 grouped by the project folder they're in, and Claude sessions can be forked
 into a new tab with one key.
 
+> **Alpha.** nu-shell is early software. Expect rough edges, and settings may
+> change between builds. Bug reports and ideas are welcome in
+> [Issues](https://github.com/wayjake/nu-shell/issues).
+
 ## Install
 
+Requirements: an Apple silicon Mac on macOS 12 or later. Claude sessions also
+need [Claude Code](https://docs.claude.com/en/docs/claude-code) installed, with
+`claude` on your PATH.
+
+1. Download `nu-shell-<version>-arm64.dmg` from
+   [Releases](https://github.com/wayjake/nu-shell/releases).
+2. Open the disk image and drag **nu-shell** onto **Applications**.
+3. Open nu-shell from Applications. The first launch is blocked, because this
+   alpha isn't notarized by Apple. Then open **System Settings → Privacy &
+   Security**, scroll to **Security**, and click **Open Anyway**. Confirm with
+   your password or Touch ID, and open nu-shell again.
+
+If you'd rather use Terminal, this removes the download flag so macOS opens it
+like any other app:
+
 ```sh
-scripts/install-app.sh      # builds and installs /Applications/nu-shell.app
+xattr -dr com.apple.quarantine /Applications/nu-shell.app
 ```
 
-Quit nu-shell before reinstalling. Set `APP_DIR=~/Applications` to install somewhere else.
+To build from source instead, `scripts/install-app.sh` builds and installs
+`/Applications/nu-shell.app`. Quit nu-shell before reinstalling. Set
+`APP_DIR=~/Applications` to install somewhere else. To make the disk image,
+run `scripts/make-dmg.sh`; it writes `target/release-dist/`.
 
 ## Run from source
 

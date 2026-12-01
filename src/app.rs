@@ -17,6 +17,7 @@ use eframe::egui::{
 
 use crate::claude::{self, AgentStatus, ClaudeLaunch};
 use crate::input::{self, MouseButton};
+use crate::intro::{self, Choice};
 use crate::procinfo;
 use crate::prompts::{self, PromptLog};
 use crate::render::{self, Metrics};
@@ -135,6 +136,10 @@ pub struct App {
     seek: Option<Seek>,
     /// The row a jump landed on, highlighted briefly.
     flash: Option<Flash>,
+    /// The first-run intro, at the card it shows; None when closed.
+    intro: Option<usize>,
+    /// Whether the intro was dismissed before. Saved in state.json.
+    intro_seen: bool,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -213,6 +218,8 @@ impl App {
             prompt_logs: HashMap::new(),
             seek: None,
             flash: None,
+            intro: None,
+            intro_seen: false,
         };
 
         app.restore(state::load());
@@ -231,6 +238,8 @@ impl App {
 
     fn restore(&mut self, saved: Saved) {
         self.show_prompts = saved.show_prompts;
+        self.intro_seen = saved.intro_seen;
+        self.intro = (!saved.intro_seen).then_some(0);
         let mut ids = Vec::new();
         for tab in saved.tabs {
             if !tab.cwd.is_dir() {
@@ -612,7 +621,7 @@ impl App {
             })
             .collect();
         let active = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        state::save(&Saved { tabs, active, show_prompts: self.show_prompts });
+        state::save(&Saved { tabs, active, show_prompts: self.show_prompts, intro_seen: self.intro_seen });
         self.dirty_since = None;
     }
 
@@ -694,6 +703,10 @@ impl App {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, events: &[Event]) {
+        if self.intro.is_some() {
+            self.intro_keys(ctx, events);
+            return;
+        }
         // Typing takes over from a jump still scrolling.
         if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_))) {
             self.seek = None;
@@ -732,6 +745,34 @@ impl App {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // ---- intro -----------------------------------------------------------
+
+    /// While the intro is up, its keys move through it, and ⌘ shortcuts still
+    /// work. Everything else is dropped rather than typed into the shell.
+    fn intro_keys(&mut self, ctx: &egui::Context, events: &[Event]) {
+        for event in events {
+            let Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
+            if modifiers.mac_cmd {
+                self.shortcut(ctx, *key, *modifiers);
+            } else if let Some(choice) = intro::key_choice(*key) {
+                self.intro_choice(choice);
+            }
+        }
+    }
+
+    fn intro_choice(&mut self, choice: Choice) {
+        let Some(step) = self.intro else { return };
+        match choice {
+            Choice::Next if step + 1 < intro::STEPS => self.intro = Some(step + 1),
+            Choice::Back => self.intro = Some(step.saturating_sub(1)),
+            Choice::Next | Choice::Close => {
+                self.intro = None;
+                self.intro_seen = true;
+                self.mark_dirty();
             }
         }
     }
@@ -940,6 +981,8 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new(format!("alpha {}", intro::VERSION)).small().color(theme::MUTED))
+            .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/nu-shell/issues");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.small_button("+ shell").on_hover_text("New shell here  ⌘T").clicked() {
@@ -962,6 +1005,9 @@ impl App {
                 .clicked()
             {
                 self.toggle_prompts();
+            }
+            if ui.small_button("intro").on_hover_text("Show the first-run intro again").clicked() {
+                self.intro = Some(0);
             }
         });
     }
@@ -1566,9 +1612,16 @@ impl eframe::App for App {
             let header = Rect::from_min_size(full.min, Vec2::new(full.width(), HEADER_HEIGHT));
             let body = Rect::from_min_max(Pos2::new(full.min.x, header.max.y), full.max);
             self.header(ui, header);
-            self.terminal(ui, body, &events);
+            // While the intro is up, the terminal gets no input at all.
+            self.terminal(ui, body, if self.intro.is_some() { &[] } else { &events });
             self.draw_toast(ui, body);
         });
+
+        if let Some(step) = self.intro
+            && let Some(choice) = intro::show(&ctx, step)
+        {
+            self.intro_choice(choice);
+        }
 
         self.update_window_title(&ctx);
 

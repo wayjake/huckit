@@ -1,6 +1,7 @@
 mod app;
 mod claude;
 mod input;
+mod intro;
 mod procinfo;
 mod prompts;
 mod render;

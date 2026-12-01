@@ -11,6 +11,10 @@ pub struct Saved {
     pub active: Option<usize>,
     #[serde(default)]
     pub show_prompts: bool,
+    /// The first-run intro has been dismissed. Missing in older state files,
+    /// so they count as not seen and get the intro once.
+    #[serde(default)]
+    pub intro_seen: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
