@@ -84,7 +84,8 @@ asked it; the row flashes. Right-click copies it. Claude's fullscreen
 renderer keeps the conversation to itself, so nu-shell pages through it with
 PageUp/PageDown until the `❯ prompt` row is on screen. With the classic
 renderer the conversation is in the scrollback, which is searched directly.
-A prompt that `/compact` has folded away can't be found.
+A prompt can't be found if `/compact` has folded it away, or if Claude
+shows it differently from how it's stored (a large paste, for example).
 
 **Restore.** Open tabs are saved to
 `~/Library/Application Support/nu-shell/state.json`. Tabs that were running

@@ -1062,6 +1062,12 @@ impl App {
             self.flash = Some(Flash { tab: id, line, at: Instant::now() });
             return;
         }
+        // Paging sends keys, so make sure they go to Claude and not to
+        // whatever replaced it.
+        if !tab.claude_running {
+            self.toast("Claude isn't running in this tab anymore".into());
+            return;
+        }
         self.seek = Some(Seek {
             tab: id,
             keys,
@@ -1102,7 +1108,7 @@ impl App {
             }
         }
         let mode = *tab.session.term.lock().mode();
-        if !mode.contains(TermMode::ALT_SCREEN) {
+        if !mode.contains(TermMode::ALT_SCREEN) || !tab.claude_running {
             self.seek = None;
             return;
         }
@@ -1133,7 +1139,7 @@ impl App {
                 let blocked = stuck && up == seek.going_up;
                 if blocked || seek.turns > 3 || (stuck && seek.turns > 1) || seek.steps > 2000 {
                     self.seek = None;
-                    self.toast("Couldn't find that prompt on screen. /compact may have folded it away".into());
+                    self.toast("Couldn't find that prompt on screen. /compact may have folded it away, or Claude shows it differently".into());
                     return;
                 }
                 seek.going_up = up;
