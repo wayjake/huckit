@@ -130,7 +130,7 @@ func draw(scale: CGFloat, to url: URL) {
          size: 12, weight: .medium, color: ink, centered: true)
 
     // First-launch note, under the pill.
-    text("First open: see \u{201C}Install\u{201D} in the README for the one Gatekeeper step.",
+    text("First open? Follow the install steps on the release page.",
          at: CGPoint(x: W / 2, y: 382), size: 10.5, color: muted, centered: true)
 
     NSGraphicsContext.restoreGraphicsState()

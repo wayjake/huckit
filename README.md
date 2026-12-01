@@ -11,7 +11,7 @@ into a new tab with one key.
 ## Install
 
 Requirements: an Apple silicon Mac on macOS 12 or later. Claude sessions also
-need [Claude Code](https://docs.claude.com/en/docs/claude-code) installed, with
+need [Claude Code](https://code.claude.com/docs/en/overview) installed, with
 `claude` on your PATH.
 
 1. Download `nu-shell-<version>-arm64.dmg` from

@@ -71,7 +71,7 @@ const CARDS: [Card; STEPS] = [
         title: "Working with Claude",
         notice: false,
         lines: &[
-            key("⌘E", "Start Claude Code in this folder. It needs `claude` on your PATH."),
+            key("⌘E", "Start Claude Code in this folder. It needs the claude command on your PATH."),
             key("⌘D", "Fork the current session into a new tab. The conversation carries over."),
             key("⌘P", "List every prompt you've sent this session, to find where you asked something."),
             plain("Shift+Enter starts a new line in Claude without sending."),
