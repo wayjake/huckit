@@ -27,7 +27,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘K | Clear scrollback |
 | ⌘= / ⌘- / ⌘0 | Font size |
 
-Option is sent as Meta, and Shift+Enter sends a newline to Claude without submitting.
+Option is sent as Meta. Shift+Enter sends ESC CR, the same bytes as Option+Enter, which Claude Code reads as a newline rather than submit.
 
 ## How it works
 
@@ -84,3 +84,11 @@ about 200 MB for each `claude` process it runs.
 | `src/snapshot.rs` | Debug screenshots (see CLAUDE.md) |
 
 `cargo test` runs the unit tests and headless PTY tests.
+
+## Known limitations
+
+- macOS only for now. The cwd and process lookups have Linux fallbacks, but nothing else has been tried there.
+- No splits, no search, and only basic IME support (committed text only).
+- The kitty keyboard protocol is off. Claude Code falls back to legacy key encoding, so Shift+Enter is sent as ESC CR.
+- Forking a `claude` you started by hand forks the folder's most recent conversation, which may not be the one in that tab. Sessions started with ⌘E always fork exactly.
+- New tabs run your full shell config. oh-my-zsh's update check can stop a tab at its `[Y/n]` prompt before Claude starts. Answer it, or set `DISABLE_AUTO_UPDATE=true`.

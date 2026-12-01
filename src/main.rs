@@ -11,11 +11,14 @@ mod theme;
 use std::path::PathBuf;
 
 /// Variables a parent terminal or Claude Code session sets that would confuse
-/// programs started inside nu-shell. `CLAUDECODE` in particular makes a child
-/// `claude` think it's nested in another one.
+/// programs started inside nu-shell. Launched from inside Claude Code, a child
+/// `claude` would otherwise think it's nested, or stop saving its transcript.
 const INHERITED_ENV: &[&str] = &[
     "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
     "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_SSE_PORT",
     "TERM_SESSION_ID",
     "ITERM_SESSION_ID",
@@ -30,10 +33,21 @@ const INHERITED_ENV: &[&str] = &[
     "OLDPWD",
 ];
 
+/// Prefixes of per-session markers Claude Code sets for its children.
+const INHERITED_ENV_PREFIXES: &[&str] =
+    &["CLAUDE_CODE_SESSION", "CLAUDE_CODE_CHILD", "CLAUDE_CODE_MESSAGING"];
+
 fn main() -> eframe::Result {
     // Safe: nothing else is running yet.
     unsafe {
         for key in INHERITED_ENV {
+            std::env::remove_var(key);
+        }
+        let prefixed: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| INHERITED_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+            .collect();
+        for key in prefixed {
             std::env::remove_var(key);
         }
     }

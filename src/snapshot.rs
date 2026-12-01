@@ -46,3 +46,56 @@ pub fn write_png(image: &Arc<ColorImage>) -> std::io::Result<()> {
     writer.write_image_data(&bytes).map_err(std::io::Error::other)?;
     Ok(())
 }
+
+/// Scripted input, for driving the app without a keyboard. Write lines to
+/// `inject.request`; each one becomes input events on the next frame:
+///
+/// ```text
+/// text echo hi          typed text (the rest of the line, verbatim)
+/// key Enter             a key press; names as in egui::Key::from_name
+/// key T cmd             with modifiers: cmd, shift, ctrl, alt
+/// paste some text       a paste
+/// ```
+pub fn inject_pending() -> bool {
+    dir().join("inject.request").exists()
+}
+
+pub fn take_injected() -> Vec<eframe::egui::Event> {
+    use eframe::egui::{Event, Key, Modifiers};
+    let path = dir().join("inject.request");
+    let Ok(script) = std::fs::read_to_string(&path) else { return Vec::new() };
+    let _ = std::fs::remove_file(&path);
+    let mut events = Vec::new();
+    for line in script.lines() {
+        let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match cmd {
+            "text" => events.push(Event::Text(rest.to_string())),
+            "paste" => events.push(Event::Paste(rest.to_string())),
+            "key" => {
+                let mut parts = rest.split_whitespace();
+                let Some(key) = parts.next().and_then(Key::from_name) else {
+                    eprintln!("nu-shell: inject: unknown key in {line:?}");
+                    continue;
+                };
+                let mut modifiers = Modifiers::NONE;
+                for m in parts {
+                    match m {
+                        "cmd" => {
+                            modifiers.mac_cmd = true;
+                            modifiers.command = true;
+                        }
+                        "shift" => modifiers.shift = true,
+                        "ctrl" => modifiers.ctrl = true,
+                        "alt" => modifiers.alt = true,
+                        _ => {}
+                    }
+                }
+                for pressed in [true, false] {
+                    events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                }
+            }
+            _ => {}
+        }
+    }
+    events
+}

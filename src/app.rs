@@ -65,23 +65,23 @@ impl Tab {
     }
 
     fn label(&self) -> String {
-        let is_user_host = |t: &str| t.split_once(':').is_some_and(|(a, _)| a.contains('@'));
-        if let Some(title) = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty() && !is_user_host(t)) {
-            return title.to_string();
+        let claude_live =
+            self.claude_running || (self.kind == TabKind::Claude && self.status != Some(AgentStatus::Ended));
+        if claude_live {
+            // Claude titles the terminal "✳ <topic>", with the glyph animating
+            // while it works. The sidebar icon already shows that state.
+            let topic = self.title.as_deref().map(strip_status_glyph).filter(|t| !t.is_empty() && *t != "Claude Code");
+            return match topic {
+                Some(topic) => topic.to_string(),
+                None if self.forked_from.is_some() => "claude (fork)".into(),
+                None => "claude".into(),
+            };
         }
-        if self.claude_running || (self.kind == TabKind::Claude && self.status != Some(AgentStatus::Ended)) {
-            return if self.forked_from.is_some() { "claude (fork)".into() } else { "claude".into() };
+        // Shells: what's running, plus where in the folder when not at its root.
+        match self.cwd.strip_prefix(&self.group) {
+            Ok(rel) if !rel.as_os_str().is_empty() => format!("{} · {}", self.foreground, rel.display()),
+            _ => self.foreground.clone(),
         }
-        // Shell themes often title the window "user@host:~/path"; the path
-        // alone is enough here.
-        if let Some(title) = &self.title
-            && let Some((user_host, path)) = title.split_once(':')
-            && user_host.contains('@')
-            && !path.trim().is_empty()
-        {
-            return path.trim().to_string();
-        }
-        self.foreground.clone()
     }
 }
 
@@ -433,6 +433,7 @@ impl App {
     fn poll(&mut self) {
         let mut exited = Vec::new();
         let mut regrouped = false;
+        let mut session_changed = false;
         let window_focused = self.window_focused;
         let active = self.active;
         for tab in &mut self.tabs {
@@ -458,8 +459,9 @@ impl App {
                 && Some(hook.changed_at) != tab.status_at
             {
                 tab.status_at = Some(hook.changed_at);
-                if hook.session_id.is_some() {
+                if hook.session_id.is_some() && hook.session_id != tab.claude_session {
                     tab.claude_session = hook.session_id;
+                    session_changed = true;
                 }
                 if hook.transcript.is_some() {
                     tab.transcript = hook.transcript;
@@ -485,6 +487,9 @@ impl App {
         if snapshot::take_request() {
             self.write_snapshot_text();
             self.snapshot_frames = 10;
+        }
+        if session_changed {
+            self.mark_dirty();
         }
         if regrouped {
             self.cleanup_folders();
@@ -569,7 +574,10 @@ impl App {
                     self.close(id);
                 }
             }
-            Key::Q => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Key::Q => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.request_repaint();
+            }
             Key::K => {
                 if let Some(tab) = self.active_tab() {
                     tab.session.term.lock().grid_mut().clear_history();
@@ -797,9 +805,9 @@ impl App {
         let mut text = state::tildify(&tab.cwd);
         if let Some(parent) = tab.forked_from.as_deref() {
             if parent == "latest" {
-                text.push_str("   ⑂ fork of the latest session");
+                text.push_str("   ↳ fork of the latest session");
             } else {
-                text.push_str(&format!("   ⑂ fork of {}", &parent[..parent.len().min(8)]));
+                text.push_str(&format!("   ↳ fork of {}", &parent[..parent.len().min(8)]));
             }
         }
         if let Some(message) = tab.status_message.as_deref().filter(|_| tab.status == Some(AgentStatus::NeedsInput)) {
@@ -1051,7 +1059,17 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        if snapshot::inject_pending() {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
         ctx.request_repaint_after(POLL_EVERY);
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if snapshot::inject_pending() {
+            raw_input.events.extend(snapshot::take_injected());
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1093,6 +1111,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.poll();
         self.save();
+        for tab in &self.tabs {
+            claude::clear_hook_state(&self.hooks_dir, &tab.uuid);
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1136,6 +1157,14 @@ fn tab_tooltip(tab: &Tab) -> String {
         lines.push(msg.clone());
     }
     lines.join("\n")
+}
+
+fn strip_status_glyph(title: &str) -> &str {
+    let title = title.trim();
+    match title.split_once(' ') {
+        Some((first, rest)) if !first.chars().any(char::is_alphanumeric) => rest.trim(),
+        _ => title,
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1190,6 +1219,8 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 fn setup_style(ctx: &egui::Context) {
+    // ⌘= / ⌘- / ⌘0 change the terminal font size, not egui's zoom.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.set_visuals(egui::Visuals::dark());
     ctx.global_style_mut(|style| {
         style.visuals.panel_fill = theme::rgb(theme::BG);

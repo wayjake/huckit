@@ -21,6 +21,16 @@ touch "$D/snapshot.request"   # picked up on the next poll (≤400 ms)
 
 This works even when the window is covered.
 
+To drive it, write input to `$D/inject.request`, one event per line. Key names follow `egui::Key::from_name`, so digits are `1`, not `Num1`:
+
+```sh
+printf '%s\n' 'text echo hi' 'key Enter' 'key T cmd' 'key Tab ctrl shift' > "$D/inject.request"
+```
+
+Test in scratch git repos, not the user's projects. Quit with an injected `key Q cmd` rather than `pkill`. That saves state and closes Claude cleanly. A killed Claude falls back to its classic renderer on the next launch. A covered window may need one more frame (a snapshot request) to finish closing.
+
+Don't run `/model` inside a test session. It saves the choice to the user's `~/.claude/settings.json` as their default.
+
 ## Things to know
 
 - The app runs the user's real shell config. Their zsh loads oh-my-zsh, whose update check can stop a new tab at a `[Y/n]` prompt. Claude also asks whether to trust any folder it hasn't seen. Launch with `DISABLE_AUTO_UPDATE=true` when testing.

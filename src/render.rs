@@ -93,6 +93,12 @@ pub fn paint(frame: &Frame, term: &Term<Listener>) {
     let cursor_color = theme::rgb(theme::CURSOR);
     let block_cursor = frame.focused && cursor.shape == CursorShape::Block;
 
+    // Backgrounds are merged into runs and emitted when a run ends, which can
+    // be after glyphs on top of them were drawn. Reserve a slot underneath
+    // everything and fill it at the end.
+    let bg_slot = painter.add(Shape::Noop);
+    let bg_shapes = std::cell::RefCell::new(Vec::<Shape>::new());
+
     let mut run: Option<TextRun> = None;
     let mut bg_run: Option<(f32, f32, f32, Color32)> = None; // x0, x1, y, color
     let mut current_row = i32::MIN;
@@ -105,11 +111,11 @@ pub fn paint(frame: &Frame, term: &Term<Listener>) {
     };
     let flush_bg = |bg_run: &mut Option<(f32, f32, f32, Color32)>| {
         if let Some((x0, x1, y, color)) = bg_run.take() {
-            painter.rect_filled(
+            bg_shapes.borrow_mut().push(Shape::rect_filled(
                 Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.cell_h)),
                 0.0,
                 color,
-            );
+            ));
         }
     };
 
@@ -208,6 +214,7 @@ pub fn paint(frame: &Frame, term: &Term<Listener>) {
     }
     flush_text(&mut run);
     flush_bg(&mut bg_run);
+    painter.set(bg_slot, Shape::Vec(bg_shapes.into_inner()));
 
     // Cursor shapes other than a focused block are drawn on top.
     let row = cursor.point.line.0 + offset;
@@ -254,11 +261,22 @@ fn draw_box_char(painter: &Painter, c: char, rect: Rect, color: Color32, bold: b
         '┴' => (true, false, true, true, false),
         '┼' => (true, true, true, true, false),
         '╭' | '╮' | '╯' | '╰' => return draw_round_corner(painter, c, rect, color),
-        '█' => return fill(painter, rect, color),
-        '▀' => return fill(painter, Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.center().y)), color),
-        '▄' => return fill(painter, Rect::from_min_max(Pos2::new(rect.min.x, rect.center().y), rect.max), color),
-        '▌' => return fill(painter, Rect::from_min_max(rect.min, Pos2::new(rect.center().x, rect.max.y)), color),
-        '▐' => return fill(painter, Rect::from_min_max(Pos2::new(rect.center().x, rect.min.y), rect.max), color),
+        c if quadrants(c).is_some() => {
+            let bits = quadrants(c).unwrap_or(0);
+            let (min, mid, max) = (rect.min, rect.center(), rect.max);
+            let parts = [
+                (1, Rect::from_min_max(min, mid)),
+                (2, Rect::from_min_max(Pos2::new(mid.x, min.y), Pos2::new(max.x, mid.y))),
+                (4, Rect::from_min_max(Pos2::new(min.x, mid.y), Pos2::new(mid.x, max.y))),
+                (8, Rect::from_min_max(mid, max)),
+            ];
+            for (bit, part) in parts {
+                if bits & bit != 0 {
+                    painter.rect_filled(part, 0.0, color);
+                }
+            }
+            return true;
+        }
         _ => return false,
     };
     let (up, down, left, right, heavy) = lines;
@@ -279,9 +297,27 @@ fn draw_box_char(painter: &Painter, c: char, rect: Rect, color: Color32, bold: b
     true
 }
 
-fn fill(painter: &Painter, rect: Rect, color: Color32) -> bool {
-    painter.rect_filled(rect, 0.0, color);
-    true
+/// Block characters made of cell quarters: 1 upper-left, 2 upper-right,
+/// 4 lower-left, 8 lower-right.
+fn quadrants(c: char) -> Option<u8> {
+    Some(match c {
+        '▘' => 1,
+        '▝' => 2,
+        '▀' => 3,
+        '▖' => 4,
+        '▌' => 5,
+        '▞' => 6,
+        '▛' => 7,
+        '▗' => 8,
+        '▚' => 9,
+        '▐' => 10,
+        '▜' => 11,
+        '▄' => 12,
+        '▙' => 13,
+        '▟' => 14,
+        '█' => 15,
+        _ => return None,
+    })
 }
 
 fn draw_round_corner(painter: &Painter, c: char, rect: Rect, color: Color32) -> bool {
