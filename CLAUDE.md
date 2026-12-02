@@ -9,6 +9,8 @@ folders and Claude Code sessions. See README.md for features and the module map.
 - `cargo test`: unit tests plus headless PTY tests in `src/session.rs`. These tests spawn `/bin/zsh -f`.
 - `scripts/install-app.sh`: builds and installs `/Applications/nu-shell.app`, with an ad-hoc signature. The icon is drawn by `scripts/make-icon.py` and committed as `assets/AppIcon.icns`. Both this and the release use `scripts/bundle-app.sh`.
 - `scripts/make-dmg.sh`: the arm64 release image, `target/release-dist/nu-shell-<version>-arm64.dmg`. The window art comes from `scripts/make-dmg-background.swift` (committed as `assets/dmg-background.tiff`) and the Finder layout from `scripts/dmg-settings.py` (dmgbuild, no Finder needed). The build is not notarized. Keep the version in `Cargo.toml` in step with the GitHub release tag.
+- Releasing: the in-app updater (`src/update.rs`) finds a release by its tag `v<version>`, then needs a published, non-draft release on that tag with a `*-arm64.dmg` asset. GitHub's `digest` for that asset is checked before installing, and the app's `CFBundleVersion` must equal the tag's version. It reads the tags list and the lookup by tag, not the releases list: anonymous `GET /releases` was still missing alpha.2 an hour after it was published.
+- `NU_SHELL_TEST_UPDATE_CHECK=1 cargo test live_check -- --nocapture` asks the real GitHub what an alpha.1 build would be offered.
 - `NU_SHELL_TEST_TRANSCRIPT=<jsonl> cargo test real_transcript -- --nocapture` prints the prompts the ⌘P panel would show for a real session.
 - `target/` must stay out of Syncthing. `~/Work/.stignore` has a `nu-shell/target` line for it.
 
@@ -22,12 +24,12 @@ or pick up each other's requests:
 
 ```sh
 D=/tmp/nu-shell-test   # use your scratchpad
-NU_SHELL_DATA_DIR="$D" DISABLE_AUTO_UPDATE=true ./target/debug/nu-shell --claude <scratch repo> &
+NU_SHELL_BACKGROUND=1 NU_SHELL_DATA_DIR="$D" DISABLE_AUTO_UPDATE=true ./target/debug/nu-shell --claude <scratch repo> &
 touch "$D/snapshot.request"   # picked up on the next poll (≤400 ms)
 # then read $D/snapshot.png (the window) and $D/snapshot.txt (each tab's screen text + state)
 ```
 
-This works even when the window is covered.
+This works even when the window is covered. `NU_SHELL_BACKGROUND=1` opens the window without bringing nu-shell to the front, so a test copy doesn't take the user's focus or keyboard. Use it for every test launch. With `open`, pass `-g` and `--env NU_SHELL_BACKGROUND=1`.
 
 To drive it, write input to `$D/inject.request`, one event per line. Key names follow `egui::Key::from_name`, so digits are `1`, not `Num1`:
 
@@ -46,6 +48,7 @@ Don't run `/model` inside a test session. It saves the choice to the user's `~/.
 - The app runs the user's real shell config. Their zsh loads oh-my-zsh, whose update check can stop a new tab at a `[Y/n]` prompt. Claude also asks whether to trust any folder it hasn't seen. Launch with `DISABLE_AUTO_UPDATE=true` when testing.
 - Live app state is in `~/Library/Application Support/nu-shell/` (`state.json`, `hooks/`). Tests and experiments that write there should clean up afterwards.
 - `App::logic` runs even while the window is hidden, and `App::ui` doesn't. Polling, saving and snapshots therefore live in `logic`.
+- Testing an update (with `NU_SHELL_BACKGROUND=1`, which the relaunch keeps): run the binary inside a scratch `.app` (`scripts/bundle-app.sh <dir>/nu-shell.app`); outside a bundle the updater only offers a download link. `NU_SHELL_UPDATE_URL=file:///<dir>` replaces the GitHub API with a folder holding `tags` and `releases/tags/<tag>`, which can point at a local DMG. Alternatively, build the scratch bundle with a lower version in `Cargo.toml` (then restore it and `Cargo.lock`) to update from the real release. Either way the relaunched app keeps `NU_SHELL_DATA_DIR`. `hdiutil detach` can take ten seconds, so the updater detaches in the background.
 - Claude's native binary shows up as a version number in the process name, so detect it by path (`procinfo::is_claude_exe`).
 - Claude writes a fork's transcript only after its first new message, and the copied entries take the fork's `sessionId`. Inherited prompts are found by comparing with the fork time we record (`forked_at`).
 - Hold the `term` lock only briefly. The PTY thread needs it to parse output.

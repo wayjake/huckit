@@ -121,6 +121,17 @@ shows it differently from how it's stored (a large paste, for example).
 `~/Library/Application Support/nu-shell/state.json`. Tabs that were running
 Claude come back with `claude --resume <id>`.
 
+**Updates.** A few seconds after launch, and every six hours after that, the
+installed app asks GitHub whether a newer release exists. If one does, the
+sidebar footer offers it. Nothing is downloaded until you click **Update and
+restart**. The app then downloads the release's disk image, checks it against
+the SHA-256 that GitHub publishes for it, quits, swaps in the new app, and
+reopens it with your tabs. If Claude is mid-turn in any tab, it asks you to
+click again first. Right-click the version label in the footer to check now,
+or to turn automatic checks off. An app that isn't in a folder you can write
+to (still on the disk image, or never moved out of Downloads) gets a download
+link instead. Builds run with `cargo run` don't check on their own.
+
 ## Stack
 
 Rust: [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) for

@@ -21,6 +21,9 @@ pub struct Saved {
     /// The sidebar's width in points, as last dragged.
     #[serde(default)]
     pub sidebar_width: Option<f32>,
+    /// Look for new releases on GitHub. None (an older state file) means yes.
+    #[serde(default)]
+    pub check_updates: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

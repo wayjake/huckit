@@ -26,6 +26,7 @@ use crate::session::{self, Session, SpawnOptions, Waker};
 use crate::snapshot;
 use crate::state::{self, Saved, SavedTab};
 use crate::theme;
+use crate::update::{self, Phase, Updater};
 
 const SIDEBAR_WIDTH: f32 = 236.0;
 /// How far the sidebar can be dragged, margins included.
@@ -148,6 +149,14 @@ pub struct App {
     intro: Option<usize>,
     /// Whether the intro was dismissed before. Saved in state.json.
     intro_seen: bool,
+    updater: Updater,
+    /// Look for new releases in the background.
+    check_updates: bool,
+    /// "Update and restart" was clicked while Claude was mid-turn; the next
+    /// click restarts anyway.
+    confirm_restart: bool,
+    /// An update is staged; quit so the helper can swap it in.
+    restarting: bool,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -230,6 +239,10 @@ impl App {
             flash: None,
             intro: None,
             intro_seen: false,
+            updater: Updater::new(),
+            check_updates: true,
+            confirm_restart: false,
+            restarting: false,
         };
 
         app.restore(state::load());
@@ -249,6 +262,7 @@ impl App {
     fn restore(&mut self, saved: Saved) {
         self.show_prompts = saved.show_prompts;
         self.intro_seen = saved.intro_seen;
+        self.check_updates = saved.check_updates.unwrap_or(true);
         self.intro = (!saved.intro_seen).then_some(0);
         self.sidebar_width = saved.sidebar_width.unwrap_or(SIDEBAR_WIDTH).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         let mut ids = Vec::new();
@@ -633,6 +647,7 @@ impl App {
                 out.push_str(&tab.session.screen_text());
             }
         }
+        out.push_str(&format!("=== update phase={:?} dismissed={:?}\n", self.updater.phase, self.updater.dismissed));
         snapshot::write_text(&out);
     }
 
@@ -665,6 +680,7 @@ impl App {
             collapsed_folders: self.collapsed_folders.clone(),
             sidebar_width: Some(self.sidebar_width),
             intro_seen: self.intro_seen,
+            check_updates: Some(self.check_updates),
         });
         self.dirty_since = None;
     }
@@ -1064,8 +1080,22 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new(format!("alpha {}", intro::VERSION)).small().color(theme::MUTED))
-            .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/nu-shell/issues");
+        self.update_notice(ui);
+        let version = ui
+            .add(
+                egui::Label::new(egui::RichText::new(format!("alpha {}", intro::VERSION)).small().color(theme::MUTED))
+                    .sense(Sense::click()),
+            )
+            .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/nu-shell/issues\nRight-click for updates.");
+        version.context_menu(|ui| {
+            if ui.button("Check for updates now").clicked() {
+                self.updater.dismissed = None;
+                self.updater.check_now();
+            }
+            if ui.checkbox(&mut self.check_updates, "Check automatically").changed() {
+                self.mark_dirty();
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.small_button("+ shell").on_hover_text("New shell here  ⌘T").clicked() {
@@ -1093,6 +1123,98 @@ impl App {
                 self.intro = Some(0);
             }
         });
+    }
+
+    /// The update offer above the footer buttons, while there is one.
+    fn update_notice(&mut self, ui: &mut egui::Ui) {
+        let busy = self.tabs.iter().filter(|t| t.status == Some(AgentStatus::Busy)).count();
+        let phase = self.updater.phase.clone();
+        let (release, title, detail): (Option<update::Release>, String, Option<String>) = match &phase {
+            Phase::Downloading(r) => (None, format!("Downloading {}…", r.version), None),
+            Phase::Failed { release, message } => {
+                let mut chars = message.chars();
+                let message = chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>());
+                (release.clone(), "The update didn't install".into(), message.map(|m| format!("{m}.")))
+            }
+            Phase::Available(_) => match self.updater.offer() {
+                Some(r) => {
+                    let detail = (self.confirm_restart && busy > 0).then(|| {
+                        format!("Claude is working in {busy} tab{}. Restarting stops that turn.", if busy == 1 { "" } else { "s" })
+                    });
+                    (Some(r.clone()), format!("nu-shell {} is available", r.version), detail)
+                }
+                None => return,
+            },
+            Phase::Idle | Phase::Checking => return,
+        };
+
+        egui::Frame::new()
+            .fill(theme::SIDEBAR_ACTIVE)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if matches!(phase, Phase::Downloading(_)) {
+                        ui.add(egui::Spinner::new().size(11.0));
+                    }
+                    ui.label(egui::RichText::new(title).size(12.0).color(theme::TEXT));
+                });
+                if let Some(detail) = detail {
+                    let color = if matches!(phase, Phase::Failed { .. }) { theme::NEEDS_INPUT } else { theme::BUSY };
+                    ui.label(egui::RichText::new(detail).size(11.0).color(color));
+                }
+                let Some(release) = release else {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Download").clicked() {
+                            open_url(update::RELEASES_PAGE);
+                        }
+                        if ui.small_button("Dismiss").clicked() {
+                            self.updater.phase = Phase::Idle;
+                        }
+                    });
+                    return;
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match &phase {
+                        Phase::Available(_) => match update::installable_bundle() {
+                            Ok(_) => {
+                                let label = if self.confirm_restart && busy > 0 { "Restart anyway" } else { "Update and restart" };
+                                let button = egui::Button::new(egui::RichText::new(label).color(theme::SIDEBAR_BG)).small().fill(theme::CLAUDE);
+                                let resp = ui.add(button).on_hover_text("Download it, then restart into it. Your tabs and Claude sessions come back.");
+                                if resp.clicked() {
+                                    if busy > 0 && !self.confirm_restart {
+                                        self.confirm_restart = true;
+                                    } else {
+                                        self.confirm_restart = false;
+                                        self.updater.install(release.clone());
+                                    }
+                                }
+                            }
+                            Err(why) => {
+                                if ui.small_button("Download").on_hover_text(format!("Can't update in place: {why}.")).clicked() {
+                                    open_url(&release.page);
+                                }
+                            }
+                        },
+                        _ => {
+                            if ui.small_button("Try again").clicked() {
+                                self.updater.install(release.clone());
+                            }
+                        }
+                    }
+                    if ui.small_button("What's new").clicked() {
+                        open_url(&release.page);
+                    }
+                    if ui.small_button("Later").clicked() {
+                        self.confirm_restart = false;
+                        self.updater.dismissed = Some(release.version.clone());
+                        self.updater.phase = Phase::Available(release.clone());
+                    }
+                });
+            });
+        ui.add_space(6.0);
     }
 
     // ---- prompt history ----------------------------------------------------
@@ -1647,8 +1769,23 @@ impl eframe::App for App {
             self.last_poll = Instant::now();
         }
         self.step_seek(ctx);
+        let auto = self.check_updates && Updater::auto_checks_apply();
+        for event in self.updater.tick(auto) {
+            match event {
+                update::Event::Toast(message) => self.toast(message),
+                // Quitting saves the tabs; the helper waits for us to exit.
+                update::Event::Restart => self.restarting = true,
+            }
+        }
         if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
             self.save();
+        }
+        if self.restarting {
+            // A covered window only acts on Close once it paints a frame, so
+            // keep asking for one until it does.
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
         }
         if self.snapshot_frames > 0 {
             self.snapshot_frames -= 1;
@@ -1770,6 +1907,12 @@ fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
         Some(AgentStatus::Done) if tab.unseen => ("✓".into(), theme::DONE),
         Some(AgentStatus::Ended) => ("✻".into(), theme::MUTED),
         _ => ("✻".into(), theme::CLAUDE),
+    }
+}
+
+fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        let _ = std::process::Command::new("open").arg(url).spawn();
     }
 }
 
