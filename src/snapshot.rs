@@ -57,6 +57,8 @@ pub fn write_png(image: &Arc<ColorImage>) -> std::io::Result<()> {
 /// paste some text       a paste
 /// click 120 340         a left click at that point (logical pixels)
 /// wheel 300 400 -5      a mouse wheel of N lines at that point (negative scrolls down)
+/// press 236 300        the left button down there; `move` and `release` follow it.
+///                       Send each in its own request, so a drag spans frames.
 /// ```
 pub fn inject_pending() -> bool {
     dir().join("inject.request").exists()
@@ -94,6 +96,20 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
                 }
                 for pressed in [true, false] {
                     events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                }
+            }
+            "press" | "move" | "release" => {
+                let nums: Vec<f32> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                let (Some(&x), Some(&y)) = (nums.first(), nums.get(1)) else { continue };
+                let pos = eframe::egui::pos2(x, y);
+                events.push(Event::PointerMoved(pos));
+                if cmd != "move" {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: cmd == "press",
+                        modifiers: Modifiers::NONE,
+                    });
                 }
             }
             "click" | "wheel" => {

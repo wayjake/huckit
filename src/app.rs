@@ -27,6 +27,9 @@ use crate::state::{self, Saved, SavedTab};
 use crate::theme;
 
 const SIDEBAR_WIDTH: f32 = 236.0;
+/// How far the sidebar can be dragged, margins included.
+const SIDEBAR_MIN: f32 = 170.0;
+const SIDEBAR_MAX: f32 = 520.0;
 const PROMPTS_WIDTH: f32 = 320.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const PAD: f32 = 8.0;
@@ -74,10 +77,13 @@ impl Tab {
         self.claude_running || self.kind == TabKind::Claude || self.claude_session.is_some()
     }
 
+    /// Claude is running in the tab now, not just some time before.
+    fn claude_live(&self) -> bool {
+        self.claude_running || (self.kind == TabKind::Claude && self.status != Some(AgentStatus::Ended))
+    }
+
     fn label(&self) -> String {
-        let claude_live =
-            self.claude_running || (self.kind == TabKind::Claude && self.status != Some(AgentStatus::Ended));
-        if claude_live {
+        if self.claude_live() {
             // Claude titles the terminal "✳ <topic>", with the glyph animating
             // while it works. The sidebar icon already shows that state.
             let topic = self.title.as_deref().map(strip_status_glyph).filter(|t| !t.is_empty() && *t != "Claude Code");
@@ -112,6 +118,8 @@ pub struct App {
     next_id: u64,
     folder_order: Vec<PathBuf>,
     last_in_folder: HashMap<PathBuf, u64>,
+    collapsed_folders: Vec<PathBuf>,
+    sidebar_width: f32,
     font_size: f32,
     metrics: Option<Metrics>,
     waker: Waker,
@@ -195,6 +203,8 @@ impl App {
             next_id: 1,
             folder_order: Vec::new(),
             last_in_folder: HashMap::new(),
+            collapsed_folders: Vec::new(),
+            sidebar_width: SIDEBAR_WIDTH,
             font_size: DEFAULT_FONT_SIZE,
             metrics: None,
             waker,
@@ -231,6 +241,7 @@ impl App {
 
     fn restore(&mut self, saved: Saved) {
         self.show_prompts = saved.show_prompts;
+        self.sidebar_width = saved.sidebar_width.unwrap_or(SIDEBAR_WIDTH).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         let mut ids = Vec::new();
         for tab in saved.tabs {
             if !tab.cwd.is_dir() {
@@ -265,6 +276,8 @@ impl App {
         if let Some(Some(id)) = saved.active.and_then(|i| ids.get(i).copied()) {
             self.activate(id);
         }
+        // After activating, which opens the active tab's folder again.
+        self.collapsed_folders = saved.collapsed_folders;
     }
 
     fn spawn(&mut self, cwd: PathBuf, launch: Launch) -> Option<u64> {
@@ -373,6 +386,10 @@ impl App {
                 self.last_in_folder.insert(tab.group.clone(), id);
             }
         }
+        // The active session has to be visible, so its folder opens.
+        if let Some(group) = self.tab(id).map(|t| t.group.clone()) {
+            self.expand_folder(&group);
+        }
         if previous != Some(id) {
             self.refresh_prompts();
             self.send_focus(previous, false);
@@ -460,6 +477,8 @@ impl App {
                 self.folder_order.push(tab.group.clone());
             }
         }
+        let order = &self.folder_order;
+        self.collapsed_folders.retain(|f| order.contains(f));
     }
 
     fn activate_folder(&mut self, folder: &Path) {
@@ -467,6 +486,21 @@ impl App {
         let id = remembered.or_else(|| self.tabs.iter().filter(|t| t.group == folder).map(|t| t.id).next_back());
         if let Some(id) = id {
             self.activate(id);
+        }
+    }
+
+    fn collapse_folder(&mut self, folder: &Path) {
+        if !self.collapsed_folders.iter().any(|f| f.as_path() == folder) {
+            self.collapsed_folders.push(folder.to_path_buf());
+            self.mark_dirty();
+        }
+    }
+
+    fn expand_folder(&mut self, folder: &Path) {
+        let before = self.collapsed_folders.len();
+        self.collapsed_folders.retain(|f| f.as_path() != folder);
+        if self.collapsed_folders.len() != before {
+            self.mark_dirty();
         }
     }
 
@@ -572,8 +606,9 @@ impl App {
             for id in ids {
                 let Some(tab) = self.tab(id) else { continue };
                 let active = if self.active == Some(id) { " (active)" } else { "" };
+                let log = self.prompt_logs.get(&id);
                 out.push_str(&format!(
-                    "=== {} / {}{active}  kind={:?} fg={} claude_running={} status={:?} session={:?} forked_from={:?} cwd={}\n",
+                    "=== {} / {}{active}  kind={:?} fg={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={}\n",
                     state::folder_name(&folder),
                     tab.label(),
                     tab.kind,
@@ -582,6 +617,8 @@ impl App {
                     tab.status,
                     tab.claude_session,
                     tab.forked_from,
+                    log.and_then(|l| l.model.as_deref()),
+                    log.and_then(|l| l.effort.as_deref()),
                     tab.cwd.display(),
                 ));
                 out.push_str(&tab.session.screen_text());
@@ -612,7 +649,13 @@ impl App {
             })
             .collect();
         let active = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        state::save(&Saved { tabs, active, show_prompts: self.show_prompts });
+        state::save(&Saved {
+            tabs,
+            active,
+            show_prompts: self.show_prompts,
+            collapsed_folders: self.collapsed_folders.clone(),
+            sidebar_width: Some(self.sidebar_width),
+        });
         self.dirty_since = None;
     }
 
@@ -756,19 +799,26 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (n, (folder, ids)) in self.folders().into_iter().enumerate() {
                 let is_active_folder = active_group.as_ref() == Some(&folder);
+                let collapsed = self.collapsed_folders.contains(&folder);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
                 let painter = ui.painter();
                 if resp.hovered() {
                     painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
                 }
                 let name_color = if is_active_folder { theme::TEXT } else { theme::MUTED };
-                painter.text(
-                    rect.left_center() + Vec2::new(10.0, 0.0),
-                    Align2::LEFT_CENTER,
+                // Stop short of the ⌘N shortcut (and the arrow after the name).
+                let mut job = egui::text::LayoutJob::single_section(
                     state::folder_name(&folder),
-                    FontId::new(13.0, FontFamily::Name(render::BOLD_FAMILY.into())),
-                    name_color,
+                    egui::TextFormat::simple(FontId::new(13.0, FontFamily::Name(render::BOLD_FAMILY.into())), name_color),
                 );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width - 10.0 - 40.0 - if collapsed { 16.0 } else { 0.0 });
+                let galley = painter.layout_job(job);
+                let name_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley.size());
+                painter.galley(name_rect.min, galley, name_color);
+                // Only a closed folder shows the arrow, just after the name. Clicking the row toggles it.
+                if collapsed {
+                    draw_disclosure(painter, Pos2::new(name_rect.right() + 9.0, rect.center().y), false);
+                }
                 if n < 9 {
                     painter.text(
                         rect.right_center() - Vec2::new(10.0, 0.0),
@@ -783,6 +833,8 @@ impl App {
                     folder_clicked = Some(folder.clone());
                 }
 
+                // A collapsed folder keeps its row but lists no sessions.
+                let ids = if collapsed { Vec::new() } else { ids };
                 for id in ids {
                     let Some(tab) = self.tab(id) else { continue };
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
@@ -802,19 +854,21 @@ impl App {
                         icon_color,
                     );
                     let text_color = if selected { theme::TEXT } else { Color32::from_gray(0xa8) };
-                    let label = truncate(&tab.label(), 26);
-                    painter.text(
-                        rect.left_center() + Vec2::new(34.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(12.5),
-                        text_color,
+                    let log = self.prompt_logs.get(&id);
+                    let prompts = log.filter(|l| !l.prompts.is_empty());
+                    // Leave room on the right for the unseen dot and the prompt count.
+                    let right = 8.0 + if tab.unseen { 14.0 } else { 0.0 } + if prompts.is_some() && !tab.expanded { 20.0 } else { 0.0 };
+                    let mut job = egui::text::LayoutJob::single_section(
+                        tab.label(),
+                        egui::TextFormat::simple(FontId::proportional(12.5), text_color),
                     );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(width - 34.0 - right);
+                    let galley = painter.layout_job(job);
+                    painter.galley(Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0), galley, text_color);
                     if tab.unseen {
                         painter.circle_filled(rect.right_center() - Vec2::new(12.0, 0.0), 3.5, unseen_color(tab));
                     }
-                    let log = self.prompt_logs.get(&id).filter(|l| !l.prompts.is_empty());
-                    if let Some(log) = log {
+                    if let Some(log) = prompts {
                         draw_disclosure(painter, rect.left_center() + Vec2::new(9.0, 0.0), tab.expanded);
                         if !tab.expanded {
                             painter.text(
@@ -830,13 +884,36 @@ impl App {
                     let resp = resp.on_hover_text(tab_tooltip(tab));
                     if resp.clicked() {
                         let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < rect.left() + 16.0);
-                        if on_arrow && log.is_some() {
+                        if on_arrow && prompts.is_some() {
                             toggle = Some(id);
                         } else {
                             clicked = Some(id);
                         }
                     }
-                    if let Some(log) = log.filter(|_| tab.expanded) {
+                    // The open session shows what it runs on, unless its list is folded away.
+                    let model = log.and_then(|l| l.model.as_deref()).filter(|_| selected && tab.expanded && tab.claude_live());
+                    if let Some(model) = model {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+                        let painter = ui.painter();
+                        if prompts.is_some() {
+                            let x = r.left() + 22.0;
+                            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+                        }
+                        let effort = log.and_then(|l| l.effort.as_deref());
+                        let mut x = r.left() + 34.0;
+                        x = draw_badge(painter, Pos2::new(x, r.center().y), &prompts::model_label(model), theme::CLAUDE).right() + 5.0;
+                        if let Some(effort) = effort {
+                            // In a narrow sidebar, just the level.
+                            let long = format!("{effort} effort");
+                            let fits = painter.layout_no_wrap(long.clone(), FontId::proportional(10.5), Color32::WHITE).size().x + 12.0 <= r.right() - x;
+                            draw_badge(painter, Pos2::new(x, r.center().y), if fits { &long } else { effort }, effort_color(effort));
+                        }
+                        resp.on_hover_text(match effort {
+                            Some(effort) => format!("{model}, {effort} effort\nfrom Claude's latest reply"),
+                            None => format!("{model}\nfrom Claude's latest reply"),
+                        });
+                    }
+                    if let Some(log) = prompts.filter(|_| tab.expanded) {
                         let forked_at = tab.forked_at.as_deref();
                         let total = log.prompts.len();
                         let from = if tab.all_prompts { 0 } else { total.saturating_sub(TREE_LATEST) };
@@ -910,7 +987,12 @@ impl App {
         });
 
         if let Some(folder) = folder_clicked {
-            self.activate_folder(&folder);
+            if self.collapsed_folders.iter().any(|f| *f == folder) {
+                self.expand_folder(&folder);
+                self.activate_folder(&folder);
+            } else {
+                self.collapse_folder(&folder);
+            }
         }
         if let Some(tab) = toggle.and_then(|id| self.tab_mut(id)) {
             tab.expanded = !tab.expanded;
@@ -1266,7 +1348,12 @@ impl App {
 
     fn terminal(&mut self, ui: &mut egui::Ui, rect: Rect, events: &[Event]) {
         let id = ui.scope_id().with("terminal");
-        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        // The sidebar's resize handle reaches a few points into our left edge
+        // (inside the padding). Stay out of it so dragging there resizes the
+        // sidebar rather than selecting text.
+        let mut hit = rect;
+        hit.min.x += ui.style().interaction.resize_grab_radius_side;
+        let resp = ui.interact(hit, id, Sense::click_and_drag());
         resp.request_focus();
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -1363,7 +1450,7 @@ impl App {
                             PointerButton::Secondary => MouseButton::Right,
                             _ => continue,
                         };
-                        if *pressed && !rect.contains(*pos) {
+                        if *pressed && !hit.contains(*pos) {
                             continue;
                         }
                         if !*pressed && self.mouse_down.is_none() {
@@ -1547,9 +1634,10 @@ impl eframe::App for App {
         let events = ui.input(|i| i.events.clone());
         self.handle_keyboard(&ctx, &events);
 
-        egui::Panel::left("sidebar")
-            .resizable(false)
-            .exact_size(SIDEBAR_WIDTH)
+        let sidebar = egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(self.sidebar_width)
+            .size_range(SIDEBAR_MIN..=SIDEBAR_MAX)
             .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(8, 6)))
             .show(ui, |ui| {
                 egui::Panel::bottom("sidebar-footer")
@@ -1557,6 +1645,11 @@ impl eframe::App for App {
                     .show(ui, |ui| self.footer(ui));
                 self.sidebar(ui);
             });
+        let width = sidebar.response.rect.width();
+        if (width - self.sidebar_width).abs() >= 0.5 {
+            self.sidebar_width = width;
+            self.mark_dirty();
+        }
 
         if self.show_prompts {
             egui::Panel::right("prompts")
@@ -1614,7 +1707,7 @@ fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool) {
 fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     if !tab.is_claude() {
-        return ("›".into(), theme::MUTED);
+        return ("$".into(), theme::MUTED);
     }
     match tab.status {
         _ if !tab.claude_running && tab.kind == TabKind::Shell => ("✻".into(), theme::MUTED),
@@ -1623,6 +1716,28 @@ fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
         Some(AgentStatus::Done) if tab.unseen => ("✓".into(), theme::DONE),
         Some(AgentStatus::Ended) => ("✻".into(), theme::MUTED),
         _ => ("✻".into(), theme::CLAUDE),
+    }
+}
+
+/// A small rounded label, left-aligned at `left`. Returns its rect.
+fn draw_badge(painter: &egui::Painter, left: Pos2, text: &str, color: Color32) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), color);
+    let rect = Rect::from_min_size(
+        Pos2::new(left.x, left.y - galley.size().y / 2.0 - 2.0),
+        galley.size() + Vec2::new(12.0, 4.0),
+    );
+    painter.rect_filled(rect, 4.0, color.gamma_multiply(0.14));
+    painter.galley(rect.min + Vec2::new(6.0, 2.0), galley, color);
+    rect
+}
+
+/// Effort levels shade from muted (low) to warm (max).
+fn effort_color(effort: &str) -> Color32 {
+    match effort {
+        "low" => theme::MUTED,
+        "medium" => Color32::from_rgb(0x8f, 0xa8, 0xc8),
+        "high" => theme::BUSY,
+        _ => theme::NEEDS_INPUT,
     }
 }
 

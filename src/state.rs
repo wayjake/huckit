@@ -11,6 +11,12 @@ pub struct Saved {
     pub active: Option<usize>,
     #[serde(default)]
     pub show_prompts: bool,
+    /// Folders collapsed in the sidebar, by path.
+    #[serde(default)]
+    pub collapsed_folders: Vec<PathBuf>,
+    /// The sidebar's width in points, as last dragged.
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -5,10 +5,14 @@
 //! entries for prompts typed at the input box, and `queued_command`
 //! attachments for messages sent while Claude was mid-turn. Tool results,
 //! task notifications and injected context have other origins.
+//!
+//! Claude's own replies (`assistant` entries) carry the model that answered
+//! and the effort it ran at, so the latest one says what the session uses now.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,11 +30,15 @@ pub struct PromptLog {
     session: String,
     offset: u64,
     pub prompts: Vec<Prompt>,
+    /// The model of Claude's latest reply, e.g. `claude-opus-5-5`.
+    pub model: Option<String>,
+    /// The effort level of that reply, e.g. `high`. None for models without one.
+    pub effort: Option<String>,
 }
 
 impl PromptLog {
     pub fn new(path: PathBuf, session: String) -> PromptLog {
-        PromptLog { path, session, offset: 0, prompts: Vec::new() }
+        PromptLog { path, session, offset: 0, prompts: Vec::new(), model: None, effort: None }
     }
 
     /// Read whatever was appended since last time. Returns true if new
@@ -42,6 +50,8 @@ impl PromptLog {
             // Rewritten from scratch; start over.
             self.offset = 0;
             self.prompts.clear();
+            self.model = None;
+            self.effort = None;
         }
         if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;
@@ -55,6 +65,12 @@ impl PromptLog {
         self.offset += end as u64 + 1;
 
         let before = self.prompts.len();
+        let lines = || bytes[..end].split(|b| *b == b'\n').filter_map(|l| std::str::from_utf8(l).ok());
+        // Only the newest reply matters, so read back from the end.
+        if let Some((model, effort)) = lines().rev().find_map(parse_reply) {
+            self.model = Some(model);
+            self.effort = effort;
+        }
         for line in bytes[..end].split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { continue };
             if let Some(prompt) = parse_line(line, &self.session) {
@@ -100,6 +116,65 @@ pub fn parse_line(line: &str, session: &str) -> Option<Prompt> {
         .and_then(Value::as_str)
         .is_some_and(|id| id != session);
     Some(Prompt { text, timestamp: timestamp.and_then(Value::as_str).map(str::to_string), inherited })
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, rename = "isSidechain")]
+    is_sidechain: bool,
+    message: Option<ReplyMessage>,
+    effort: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ReplyMessage {
+    model: Option<String>,
+}
+
+/// The model and effort of a reply from Claude, if the line is one.
+pub fn parse_reply(line: &str) -> Option<(String, Option<String>)> {
+    if !line.contains("\"type\":\"assistant\"") {
+        return None;
+    }
+    // A typed parse skips the reply's content instead of building it.
+    let reply: Reply = serde_json::from_str(line).ok()?;
+    if reply.kind != "assistant" || reply.is_sidechain {
+        return None;
+    }
+    // Errors and interruptions are written as replies from "<synthetic>".
+    let model = reply.message?.model.filter(|m| m.starts_with("claude"))?;
+    let effort = reply.effort.and_then(|e| match e {
+        Value::String(s) => Some(s),
+        other => other.get("level").and_then(Value::as_str).map(str::to_string),
+    });
+    Some((model, effort))
+}
+
+/// `claude-opus-5-5` → `Opus 5.5`, `claude-3-5-sonnet-20241022` → `Sonnet 3.5`.
+/// Anything else is shown as it is.
+pub fn model_label(id: &str) -> String {
+    let base = id.split('[').next().unwrap_or(id);
+    let Some(rest) = base.strip_prefix("claude-") else { return id.to_string() };
+    let mut family = None;
+    let mut version = Vec::new();
+    for part in rest.split('-') {
+        if part.chars().all(|c| c.is_ascii_digit()) {
+            // Skip a release date like 20241022.
+            if part.len() <= 2 {
+                version.push(part);
+            }
+        } else if family.is_none() {
+            let mut chars = part.chars();
+            family = chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>());
+        } else {
+            return id.to_string();
+        }
+    }
+    let Some(family) = family else { return id.to_string() };
+    let label = if version.is_empty() { family } else { format!("{family} {}", version.join(".")) };
+    if id.contains("[1m]") { format!("{label} 1M") } else { label }
 }
 
 /// Prompt text for display: text blocks joined, images noted, slash
@@ -297,6 +372,52 @@ mod tests {
             let text: String = p.text.chars().take(70).collect();
             println!("{:>2}. [{when}] {text}", i + 1);
         }
+        println!("model {:?}, effort {:?}", log.model, log.effort);
+    }
+
+    #[test]
+    fn reply_model_and_effort() {
+        let reply = |v: serde_json::Value| parse_reply(&line(v));
+        let r = reply(serde_json::json!({
+            "type": "assistant", "effort": "high", "advisorModel": "claude-fable-5-2",
+            "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "hi"}]}
+        }));
+        assert_eq!(r, Some(("claude-opus-5-5".into(), Some("high".into()))));
+        let r = reply(serde_json::json!({"type": "assistant", "message": {"model": "claude-haiku-5-5"}}));
+        assert_eq!(r, Some(("claude-haiku-5-5".into(), None)));
+        assert!(reply(serde_json::json!({"type": "assistant", "message": {"model": "<synthetic>"}})).is_none());
+        assert!(reply(serde_json::json!({"type": "assistant", "isSidechain": true, "message": {"model": "claude-haiku-5-5"}})).is_none());
+        // A prompt that mentions the string is still a prompt.
+        let quoted = line(serde_json::json!({"type": "user", "message": {"content": "\"type\":\"assistant\""}}));
+        assert!(parse_reply(&quoted).is_none());
+    }
+
+    #[test]
+    fn latest_reply_wins() {
+        let path = std::env::temp_dir().join(format!("nu-shell-reply-{}.jsonl", uuid::Uuid::new_v4()));
+        let reply = |model: &str, effort: &str| {
+            line(serde_json::json!({"type": "assistant", "effort": effort, "message": {"model": model}})) + "\n"
+        };
+        std::fs::write(&path, reply("claude-opus-5-5", "high") + &reply("claude-sonnet-5-5", "low")).unwrap();
+        let mut log = PromptLog::new(path.clone(), S.into());
+        log.refresh();
+        assert_eq!((log.model.as_deref(), log.effort.as_deref()), (Some("claude-sonnet-5-5"), Some("low")));
+        // A later chunk with no reply keeps what we had.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"{\"type\":\"user\"}\n").unwrap();
+        log.refresh();
+        assert_eq!(log.model.as_deref(), Some("claude-sonnet-5-5"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn model_labels() {
+        assert_eq!(model_label("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_label("claude-fable-5-2"), "Fable 5.2");
+        assert_eq!(model_label("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(model_label("claude-3-5-sonnet-20241022"), "Sonnet 3.5");
+        assert_eq!(model_label("claude-opus-5-5[1m]"), "Opus 5.5 1M");
+        assert_eq!(model_label("gpt-x"), "gpt-x");
     }
 
     #[test]
