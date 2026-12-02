@@ -34,6 +34,7 @@ To drive it, write input to `$D/inject.request`, one event per line. Key names f
 ```sh
 printf '%s\n' 'text echo hi' 'key Enter' 'key T cmd' 'key Tab ctrl shift' > "$D/inject.request"
 printf '%s\n' 'click 120 103' 'wheel 700 400 5' > "$D/inject.request"   # logical pixels, as in snapshot.png
+printf '%s\n' 'press 237 400' > "$D/inject.request"   # then 'move x y', then 'release x y', each in its own request so a drag spans frames
 ```
 
 Test in scratch git repos, not the user's projects. Quit with an injected `key Q cmd` rather than `pkill`. That saves state and closes Claude cleanly. A killed Claude falls back to its classic renderer on the next launch. A covered window may need one more frame (a snapshot request) to finish closing.

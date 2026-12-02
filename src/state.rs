@@ -15,6 +15,12 @@ pub struct Saved {
     /// so they count as not seen and get the intro once.
     #[serde(default)]
     pub intro_seen: bool,
+    /// Folders collapsed in the sidebar, by path.
+    #[serde(default)]
+    pub collapsed_folders: Vec<PathBuf>,
+    /// The sidebar's width in points, as last dragged.
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

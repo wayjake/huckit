@@ -10,6 +10,7 @@ use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
     Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, epaint,
 };
@@ -26,6 +27,11 @@ pub struct Metrics {
     pub cell_h: f32,
     pub regular: FontId,
     pub bold: FontId,
+    // Extra space after each glyph, so a run of text advances by exactly
+    // `cell_w`. Without it the text advances by the font's own (unsnapped)
+    // width, and it drifts away from the cursor and the backgrounds.
+    regular_spacing: f32,
+    bold_spacing: f32,
 }
 
 impl Metrics {
@@ -33,10 +39,21 @@ impl Metrics {
         let regular = FontId::monospace(font_size);
         let bold = FontId::new(font_size, FontFamily::Name(BOLD_FAMILY.into()));
         let ppp = ctx.pixels_per_point();
-        let (w, h) = ctx.fonts_mut(|f| (f.glyph_width(&regular, 'M'), f.row_height(&regular)));
+        let (w, h, bold_w) = ctx.fonts_mut(|f| {
+            (f.glyph_width(&regular, 'M'), f.row_height(&regular), f.glyph_width(&bold, 'M'))
+        });
         // Snap cells to whole physical pixels so columns stay crisp.
         let snap = |v: f32| (v * ppp).round() / ppp;
-        Metrics { ppp, cell_w: snap(w), cell_h: snap(h).max(1.0), regular, bold }
+        let cell_w = snap(w);
+        Metrics {
+            ppp,
+            cell_w,
+            cell_h: snap(h).max(1.0),
+            regular,
+            bold,
+            regular_spacing: cell_w - w,
+            bold_spacing: cell_w - bold_w,
+        }
     }
 }
 
@@ -105,8 +122,14 @@ pub fn paint(frame: &Frame, term: &Term<Listener>) {
 
     let flush_text = |run: &mut Option<TextRun>| {
         if let Some(r) = run.take() {
-            let font = if r.style.bold { m.bold.clone() } else { m.regular.clone() };
-            painter.text(Pos2::new(r.x, r.y), Align2::LEFT_TOP, r.text.trim_end(), font, r.style.fg);
+            let (font_id, extra_letter_spacing) = if r.style.bold {
+                (m.bold.clone(), m.bold_spacing)
+            } else {
+                (m.regular.clone(), m.regular_spacing)
+            };
+            let format = TextFormat { font_id, color: r.style.fg, extra_letter_spacing, ..Default::default() };
+            let galley = painter.layout_job(LayoutJob::single_section(r.text.trim_end().to_owned(), format));
+            painter.galley(Pos2::new(r.x, r.y), galley, r.style.fg);
         }
     };
     let flush_bg = |bg_run: &mut Option<(f32, f32, f32, Color32)>| {

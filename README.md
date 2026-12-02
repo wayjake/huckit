@@ -101,12 +101,21 @@ whose `origin.kind` is `"human"`, so tool results and background-task notices
 are left out. In a fork, the prompts inherited from the parent are dimmed.
 After `/clear` the list starts over, because Claude starts a new session.
 
+**Model and effort.** Under the open Claude tab, two badges show the model and
+effort level, such as `Opus 5.5` and `high effort`. They come from Claude's latest
+reply in the transcript, so after `/model` or `/effort` they change with the next
+answer. Folding the tab's prompt list hides them.
+
+**Sidebar width.** Drag the sidebar's right edge to resize it. The width is
+saved with your tabs.
+
 Click a prompt, in the sidebar or the panel, to scroll back to where you
 asked it; the row flashes. Right-click copies it. Claude's fullscreen
 renderer keeps the conversation to itself, so nu-shell pages through it with
 PageUp/PageDown until the `❯ prompt` row is on screen. With the classic
 renderer the conversation is in the scrollback, which is searched directly.
-A prompt that `/compact` has folded away can't be found.
+A prompt can't be found if `/compact` has folded it away, or if Claude
+shows it differently from how it's stored (a large paste, for example).
 
 **Restore.** Open tabs are saved to
 `~/Library/Application Support/nu-shell/state.json`. Tabs that were running
