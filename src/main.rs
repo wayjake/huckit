@@ -10,6 +10,7 @@ mod session;
 mod snapshot;
 mod state;
 mod theme;
+mod update;
 
 use std::path::PathBuf;
 
@@ -35,6 +36,8 @@ const INHERITED_ENV: &[&str] = &[
     "VSCODE_INJECTION",
     "OLDPWD",
 ];
+
+pub const BACKGROUND_ENV: &str = "NU_SHELL_BACKGROUND";
 
 /// Prefixes of per-session markers Claude Code sets for its children.
 const INHERITED_ENV_PREFIXES: &[&str] =
@@ -70,8 +73,20 @@ fn main() -> eframe::Result {
     }
     let start = app::Start { dir: start_dir, claude: start_claude };
 
+    // NU_SHELL_BACKGROUND=1 opens the window without bringing nu-shell to the
+    // front, so a test copy doesn't take over the screen or the keyboard.
+    let background = std::env::var(BACKGROUND_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = background.then(|| {
+        Box::new(|builder: &mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_activate_ignoring_other_apps(false);
+        }) as eframe::EventLoopBuilderHook
+    });
+
     let options = eframe::NativeOptions {
+        event_loop_builder,
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_active(!background)
             .with_title("nu-shell")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([520.0, 320.0])

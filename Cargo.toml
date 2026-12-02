@@ -12,6 +12,8 @@ png = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 uuid = { version = "1.29.3", features = ["v4"] }
+# The version eframe uses, for macOS event-loop options it doesn't expose.
+winit = "0.30.13"
 
 # Optimize dependencies even in debug builds. The terminal parser and renderer
 # are too slow unoptimized, but our own crate stays fast to rebuild.
