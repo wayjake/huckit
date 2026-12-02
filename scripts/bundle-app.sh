@@ -38,6 +38,14 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature so macOS runs a locally built bundle without complaint.
-codesign --force --sign - "$BUNDLE" >/dev/null
+# With DEVELOPER_ID set, sign with that Developer ID Application identity and
+# the hardened runtime, which notarization requires. Otherwise use an ad-hoc
+# signature so macOS runs a locally built bundle without complaint.
+if [ -n "${DEVELOPER_ID:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$BUNDLE"
+  codesign --verify --strict --verbose=2 "$BUNDLE" >/dev/null 2>&1
+  echo "Signed $BUNDLE with $DEVELOPER_ID"
+else
+  codesign --force --sign - "$BUNDLE" >/dev/null
+fi
 echo "Bundled $BUNDLE ($VERSION)"

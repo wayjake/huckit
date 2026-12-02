@@ -59,9 +59,36 @@ pub fn write_png(image: &Arc<ColorImage>) -> std::io::Result<()> {
 /// wheel 300 400 -5      a mouse wheel of N lines at that point (negative scrolls down)
 /// press 236 300        the left button down there; `move` and `release` follow it.
 ///                       Send each in its own request, so a drag spans frames.
+/// mods cmd              hold modifiers for every frame after, until `mods none`.
+///                       Clicks and presses carry them too.
 /// ```
 pub fn inject_pending() -> bool {
     dir().join("inject.request").exists()
+}
+
+/// Modifiers a `mods` line holds down. egui keeps them as held from the
+/// event; injected clicks carry them too.
+static HELD: std::sync::Mutex<Option<eframe::egui::Modifiers>> = std::sync::Mutex::new(None);
+
+pub fn held_modifiers() -> Option<eframe::egui::Modifiers> {
+    *HELD.lock().unwrap()
+}
+
+fn parse_modifiers<'a>(names: impl Iterator<Item = &'a str>) -> eframe::egui::Modifiers {
+    let mut modifiers = eframe::egui::Modifiers::NONE;
+    for m in names {
+        match m {
+            "cmd" => {
+                modifiers.mac_cmd = true;
+                modifiers.command = true;
+            }
+            "shift" => modifiers.shift = true,
+            "ctrl" => modifiers.ctrl = true,
+            "alt" => modifiers.alt = true,
+            _ => {}
+        }
+    }
+    modifiers
 }
 
 pub fn take_injected() -> Vec<eframe::egui::Event> {
@@ -74,6 +101,11 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
         let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
         match cmd {
             "text" => events.push(Event::Text(rest.to_string())),
+            "mods" => {
+                let modifiers = parse_modifiers(rest.split_whitespace());
+                *HELD.lock().unwrap() = (modifiers != Modifiers::NONE).then_some(modifiers);
+                events.push(Event::ModifiersChanged(modifiers));
+            }
             "paste" => events.push(Event::Paste(rest.to_string())),
             "key" => {
                 let mut parts = rest.split_whitespace();
@@ -81,19 +113,7 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
                     eprintln!("nu-shell: inject: unknown key in {line:?}");
                     continue;
                 };
-                let mut modifiers = Modifiers::NONE;
-                for m in parts {
-                    match m {
-                        "cmd" => {
-                            modifiers.mac_cmd = true;
-                            modifiers.command = true;
-                        }
-                        "shift" => modifiers.shift = true,
-                        "ctrl" => modifiers.ctrl = true,
-                        "alt" => modifiers.alt = true,
-                        _ => {}
-                    }
-                }
+                let modifiers = parse_modifiers(parts);
                 for pressed in [true, false] {
                     events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
                 }
@@ -108,7 +128,7 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
                         pos,
                         button: eframe::egui::PointerButton::Primary,
                         pressed: cmd == "press",
-                        modifiers: Modifiers::NONE,
+                        modifiers: held_modifiers().unwrap_or_default(),
                     });
                 }
             }
@@ -131,7 +151,7 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
                             pos,
                             button: eframe::egui::PointerButton::Primary,
                             pressed,
-                            modifiers: Modifiers::NONE,
+                            modifiers: held_modifiers().unwrap_or_default(),
                         });
                     }
                 }

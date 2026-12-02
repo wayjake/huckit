@@ -1,8 +1,19 @@
-# nu-shell
+<p align="center">
+  <img src="assets/icon.png" width="112" alt="nu-shell icon">
+</p>
 
-A macOS terminal built for running many Claude Code sessions at once. Tabs are
-grouped by the project folder they're in, and Claude sessions can be forked
-into a new tab with one key.
+<h1 align="center">nu-shell</h1>
+
+<p align="center">
+  A macOS terminal for running many Claude Code sessions at once.
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="nu-shell: folders in the sidebar, each with its shell tabs, and a shell in the main pane" width="860">
+</p>
+
+Tabs are grouped by the project folder they're in, and Claude sessions can be
+forked into a new tab with one key.
 
 > **Alpha.** nu-shell is early software. Expect rough edges, and settings may
 > change between builds. Bug reports and ideas are welcome in
@@ -15,19 +26,13 @@ need [Claude Code](https://code.claude.com/docs/en/overview) installed, with
 `claude` on your PATH.
 
 1. Download `nu-shell-<version>-arm64.dmg` from
-   [Releases](https://github.com/wayjake/nu-shell/releases).
+   [Releases](https://github.com/wayjake/nu-shell/releases/latest).
 2. Open the disk image and drag **nu-shell** onto **Applications**.
-3. Open nu-shell from Applications. The first launch is blocked, because this
-   alpha isn't notarized by Apple. Then open **System Settings → Privacy &
-   Security**, scroll to **Security**, and click **Open Anyway**. Confirm with
-   your password or Touch ID, and open nu-shell again.
+3. Open nu-shell. It's signed and notarized by Apple, so it opens without a
+   warning.
 
-If you'd rather use Terminal, this removes the download flag so macOS opens it
-like any other app:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/nu-shell.app
-```
+After that, new releases arrive through the app. It checks GitHub and offers
+an update in the sidebar footer.
 
 To build from source instead, `scripts/install-app.sh` builds and installs
 `/Applications/nu-shell.app`. Quit nu-shell before reinstalling. Set
@@ -56,7 +61,14 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘⇧] / ⌘⇧[ (or ⌘⌥↓ / ⌘⌥↑) | Next / previous tab in this folder |
 | ⌘C / ⌘V | Copy selection / paste |
 | ⌘K | Clear scrollback |
+| ⌘-click | Open the link under the pointer (hold ⌘ to see it underlined) |
 | ⌘= / ⌘- / ⌘0 | Font size |
+
+Links are found two ways: links a program marks up (OSC 8, which Claude Code
+uses), and plain `http://`, `https://` and `file://` URLs in the text, including
+ones that wrap onto the next line. Holding ⌘ over one underlines it and shows
+where it goes at the bottom of the window. Only web, file and `mailto:` links
+open, since a marked-up link can point anywhere.
 
 Option is sent as Meta. Shift+Enter sends ESC CR, the same bytes as Option+Enter, which Claude Code reads as a newline rather than submit.
 
@@ -87,7 +99,7 @@ tab found through `NU_SHELL_TAB_ID`. The sidebar shows the result:
 | ◆ | waiting on you (permission prompt, or idle) |
 | ✓ | finished while you were elsewhere |
 | ✻ | idle |
-| › | plain shell |
+| $ | plain shell |
 
 Hooks also report the live session ID, which changes on `/clear`, so fork
 always forks what's on screen.

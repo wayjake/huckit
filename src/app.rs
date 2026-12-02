@@ -18,6 +18,7 @@ use eframe::egui::{
 use crate::claude::{self, AgentStatus, ClaudeLaunch};
 use crate::input::{self, MouseButton};
 use crate::intro::{self, Choice};
+use crate::links;
 use crate::procinfo;
 use crate::prompts::{self, PromptLog};
 use crate::render::{self, Metrics};
@@ -1578,8 +1579,25 @@ impl App {
             let display_offset = term.grid().display_offset() as i32;
             let to_point = |col: usize, line: usize| Point::new(Line(line as i32 - display_offset), Column(col));
 
+            // ⌘ over a link underlines it, and ⌘-click opens it. The click
+            // isn't passed on, so it neither selects nor reaches the program.
+            let cmd = ui.input(|i| i.modifiers.command);
+            let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| hit.contains(*p));
+            let hover_link = pointer.filter(|_| cmd).and_then(|p| {
+                let (col, line, _) = cell_at(p);
+                links::link_at(&term, to_point(col, line))
+            });
+
             for event in events {
                 match event {
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
+                        if modifiers.command && hit.contains(*pos) =>
+                    {
+                        let (col, line, _) = cell_at(*pos);
+                        if let Some(link) = links::link_at(&term, to_point(col, line)) {
+                            open_link(&link.uri);
+                        }
+                    }
                     Event::MouseWheel { unit, delta, modifiers, .. } if hovered => {
                         let lines = match unit {
                             egui::MouseWheelUnit::Point => delta.y / metrics.cell_h,
@@ -1646,8 +1664,9 @@ impl App {
                 }
             }
 
-            // Selection, when the program isn't taking the mouse.
-            if !reporting {
+            // Selection, when the program isn't taking the mouse (and ⌘ isn't
+            // held for a link).
+            if !reporting && !cmd {
                 if resp.drag_started_by(PointerButton::Primary)
                     && let Some(start) = ui.input(|i| i.pointer.press_origin())
                 {
@@ -1687,6 +1706,10 @@ impl App {
 
             let frame = render::Frame { painter: &painter, origin, metrics: &metrics, focused };
             render::paint(&frame, &term);
+            if let Some(link) = &hover_link {
+                let offset = term.grid().display_offset() as i32;
+                draw_link_hover(ui, &painter, link, origin, &metrics, offset, rows, rect);
+            }
 
             // Where a jump to a prompt landed.
             if let Some(flash) = self.flash.as_ref().filter(|f| f.tab == active) {
@@ -1908,6 +1931,63 @@ fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
         Some(AgentStatus::Ended) => ("✻".into(), theme::MUTED),
         _ => ("✻".into(), theme::CLAUDE),
     }
+}
+
+/// A link from the terminal, if it's a kind that's safe to hand to `open`.
+fn open_link(uri: &str) {
+    if !links::openable(uri) {
+        return;
+    }
+    // Tests log the link instead of opening a browser on the user's screen.
+    if let Some(log) = std::env::var_os("NU_SHELL_OPEN_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(f, "{uri}");
+        }
+        return;
+    }
+    let _ = std::process::Command::new("open").arg(uri).spawn();
+}
+
+/// Underlines a ⌘-hovered link, and shows where it goes along the bottom
+/// (a marked-up link's text can say anything).
+#[allow(clippy::too_many_arguments)]
+fn draw_link_hover(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    link: &links::Link,
+    origin: Pos2,
+    metrics: &Metrics,
+    display_offset: i32,
+    rows: u16,
+    area: Rect,
+) {
+    let ok = links::openable(&link.uri);
+    let color = if ok { theme::rgb(theme::palette(12)) } else { theme::MUTED };
+    for (line, cols) in &link.spans {
+        let row = line.0 + display_offset;
+        if !(0..rows as i32).contains(&row) {
+            continue;
+        }
+        let y = origin.y + (row + 1) as f32 * metrics.cell_h - 1.0;
+        let x0 = origin.x + cols.start as f32 * metrics.cell_w;
+        let x1 = origin.x + cols.end as f32 * metrics.cell_w;
+        painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.5, color));
+    }
+    if ok {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let text = if ok { link.uri.clone() } else { format!("{}   (this kind of link doesn't open)", link.uri) };
+    let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(FontId::proportional(11.5), theme::TEXT));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(area.width() - 40.0);
+    let galley = painter.layout_job(job);
+    let bubble = Rect::from_min_size(
+        Pos2::new(area.left() + 8.0, area.bottom() - galley.size().y - 18.0),
+        galley.size() + Vec2::new(16.0, 8.0),
+    );
+    painter.rect(bubble, 5.0, theme::SIDEBAR_BG, Stroke::new(1.0, theme::SIDEBAR_ACTIVE), egui::StrokeKind::Inside);
+    painter.galley(bubble.min + Vec2::new(8.0, 4.0), galley, theme::TEXT);
 }
 
 fn open_url(url: &str) {

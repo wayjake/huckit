@@ -4,11 +4,21 @@
 #
 #   scripts/make-dmg.sh      # writes target/release-dist/nu-shell-<version>-arm64.dmg
 #
-# The app is ad-hoc signed, not notarized, so macOS asks once on first launch.
+# By default the app is ad-hoc signed and the image is not notarized, so macOS
+# asks once on first launch. For a public release, set both:
+#
+#   DEVELOPER_ID="Developer ID Application: Name (TEAMID)"   # signs app and image
+#   NOTARY_PROFILE=nu-shell                                   # a notarytool keychain profile
+#
+# The profile is created once with `xcrun notarytool store-credentials`.
 # README → Install has the steps.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+if [ -n "${NOTARY_PROFILE:-}" ] && [ -z "${DEVELOPER_ID:-}" ]; then
+  echo "NOTARY_PROFILE needs DEVELOPER_ID: Apple only notarizes Developer ID signed software." >&2
+  exit 1
+fi
 if [ "$(uname -m)" != arm64 ]; then
   echo "Build on an Apple silicon Mac: this produces an arm64-only image." >&2
   exit 1
@@ -53,5 +63,22 @@ target/dmg-venv/bin/dmgbuild \
   "nu-shell" "$DMG"
 
 hdiutil verify "$DMG" >/dev/null
+
+if [ -n "${DEVELOPER_ID:-}" ]; then
+  codesign --force --timestamp --sign "$DEVELOPER_ID" "$DMG"
+  codesign --verify --verbose=2 "$DMG" >/dev/null 2>&1
+fi
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+  echo "Notarizing (Apple usually answers in a few minutes)…"
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+  xcrun stapler validate "$DMG"
+  # The app inside has to pass Gatekeeper's assessment too.
+  mkdir -p "$DIST/mnt"
+  hdiutil attach -nobrowse -readonly -mountpoint "$DIST/mnt" "$DMG" >/dev/null
+  spctl --assess --type execute --verbose=2 "$DIST/mnt/nu-shell.app"
+  hdiutil detach "$DIST/mnt" >/dev/null
+fi
+
 echo "Built $DMG"
 shasum -a 256 "$DMG"
