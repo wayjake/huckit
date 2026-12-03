@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Draw the Huckit app icon as a 1024px PNG, using only the standard library.
 
-A dark rounded square with an orange prompt chevron and a light cursor bar.
+The lime H from the Huckit logo (assets/logo.png) on a near-black rounded
+square, with the logo's small sparkle. The H's crossbar rises to the right and
+slots into the right leg, which a thin dark cut shows.
 Usage: make-icon.py OUT.png
 """
 import math
@@ -13,10 +15,28 @@ SIZE = 1024
 # macOS icon grid: the body is 824px with 100px of margin for the shadow area.
 BODY_MIN, BODY_MAX, RADIUS = 100, 924, 185
 
-TOP = (0x24, 0x28, 0x31)
-BOTTOM = (0x12, 0x14, 0x18)
-ORANGE = (0xD9, 0x77, 0x57)
-CURSOR = (0xD8, 0xDB, 0xE2)
+TOP = (0x22, 0x23, 0x1F)
+BOTTOM = (0x0D, 0x0D, 0x0B)
+LIME = (0xCE, 0xF9, 0x32)
+CUT = (0x0D, 0x0D, 0x0B)
+
+# The H, traced from the logo in its own units (the logo's pixels, offset so
+# the mark's box is x 25-405, y 32-310), then scaled into the icon.
+SCALE = 1.37
+MARK_CENTER = (215, 171)
+LEFT_LEG = [(78, 32), (170, 32), (122, 310), (25, 310)]
+RIGHT_LEG = [(312, 32), (405, 32), (357, 310), (262, 310)]
+# The crossbar runs from inside the left leg to where it ends inside the
+# right leg; BAR_END is that end edge, top then bottom.
+BAR_END = ((322, 100), (305, 183))
+BAR = [(140, 152), BAR_END[0], BAR_END[1], (120, 235)]
+CUT_WIDTH = 12
+SPARKLE = (448, 6, 34)  # centre x, centre y and radius, in logo units
+
+
+def to_icon(pt):
+    x, y = pt
+    return (512 + (x - MARK_CENTER[0]) * SCALE, 512 + (y - MARK_CENTER[1]) * SCALE)
 
 
 def rounded_rect_sdf(x, y, x0, y0, x1, y1, r):
@@ -27,10 +47,30 @@ def rounded_rect_sdf(x, y, x0, y0, x1, y1, r):
     return outside + min(max(dx, dy), 0) - r
 
 
+def polygon_sdf(x, y, pts):
+    """Exact signed distance to a polygon (negative inside)."""
+    d = min((x - px) ** 2 + (y - py) ** 2 for px, py in pts)
+    inside = False
+    for i in range(len(pts)):
+        (ax, ay), (bx, by) = pts[i - 1], pts[i]
+        ex, ey, wx, wy = bx - ax, by - ay, x - ax, y - ay
+        t = max(0.0, min(1.0, (wx * ex + wy * ey) / (ex * ex + ey * ey)))
+        d = min(d, (wx - ex * t) ** 2 + (wy - ey * t) ** 2)
+        if (ay > y) != (by > y) and x < ax + (y - ay) * ex / ey:
+            inside = not inside
+    return -math.sqrt(d) if inside else math.sqrt(d)
+
+
 def segment_sdf(x, y, ax, ay, bx, by, width):
     px, py, vx, vy = x - ax, y - ay, bx - ax, by - ay
     t = max(0.0, min(1.0, (px * vx + py * vy) / (vx * vx + vy * vy)))
     return math.hypot(px - vx * t, py - vy * t) - width / 2
+
+
+def in_sparkle(x, y, cx, cy, r):
+    """A four-pointed star with concave sides (an astroid)."""
+    dx, dy = abs(x - cx) / r, abs(y - cy) / r
+    return dx ** (2 / 3) + dy ** (2 / 3) <= 1
 
 
 def coverage(d):
@@ -42,6 +82,12 @@ def blend(dst, src, a):
     return tuple(d + (s - d) * a for d, s in zip(dst, src))
 
 
+LEGS = [[to_icon(p) for p in LEFT_LEG], [to_icon(p) for p in RIGHT_LEG]]
+BAR_ICON = [to_icon(p) for p in BAR]
+CUT_A, CUT_B = to_icon(BAR_END[0]), to_icon(BAR_END[1])
+SPARKLE_ICON = (*to_icon(SPARKLE[:2]), SPARKLE[2] * SCALE)
+
+
 def pixel(x, y):
     body = coverage(rounded_rect_sdf(x, y, BODY_MIN, BODY_MIN, BODY_MAX, BODY_MAX, RADIUS))
     if body == 0:
@@ -49,17 +95,21 @@ def pixel(x, y):
     t = (y - BODY_MIN) / (BODY_MAX - BODY_MIN)
     color = tuple(a + (b - a) * t for a, b in zip(TOP, BOTTOM))
 
-    # Chevron: two thick strokes meeting at a point.
-    stroke = 74
-    chevron = min(
-        segment_sdf(x, y, 300, 330, 470, 512, stroke),
-        segment_sdf(x, y, 470, 512, 300, 694, stroke),
-    )
-    color = blend(color, ORANGE, coverage(chevron))
+    color = blend(color, LIME, coverage(min(polygon_sdf(x, y, leg) for leg in LEGS)))
+    # The dark cut where the bar meets the right leg, then the bar over it.
+    color = blend(color, CUT, coverage(segment_sdf(x, y, *CUT_A, *CUT_B, CUT_WIDTH * SCALE)))
+    color = blend(color, LIME, coverage(polygon_sdf(x, y, BAR_ICON)))
 
-    # Cursor bar.
-    bar = rounded_rect_sdf(x, y, 540, 640, 724, 708, 18)
-    color = blend(color, CURSOR, coverage(bar))
+    cx, cy, r = SPARKLE_ICON
+    if abs(x - cx) <= r + 1 and abs(y - cy) <= r + 1:
+        # The star's edge isn't a distance field, so supersample it.
+        n = 4
+        hits = sum(
+            in_sparkle(x - 0.5 + (i + 0.5) / n, y - 0.5 + (j + 0.5) / n, cx, cy, r)
+            for i in range(n)
+            for j in range(n)
+        )
+        color = blend(color, LIME, hits / (n * n))
     return (*[round(c) for c in color], round(255 * body))
 
 

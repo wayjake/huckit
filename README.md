@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/icon.png" width="112" alt="Huckit icon">
+  <img src="assets/logo.png" width="520" alt="Huckit">
 </p>
-
-<h1 align="center">Huckit</h1>
 
 <p align="center">
   A macOS terminal for running many Claude Code sessions at once.
