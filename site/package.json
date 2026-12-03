@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "react-router build",
+    "build": "react-router build && rm -f build/client/robots.txt.data build/client/sitemap.xml.data",
     "dev": "react-router dev",
     "preview": "npx --yes serve build/client",
     "typecheck": "react-router typegen && tsc",

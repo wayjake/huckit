@@ -8,24 +8,58 @@ import { DMG_URL, RELEASE_URL, REPO, VERSION } from "~/release";
 // All releases, for the links that aren't the download itself.
 const RELEASES = `${REPO}/releases`;
 
-const TITLE = "Huckit: a terminal for running many Claude Code sessions";
+// Search results cut titles near 60 characters and descriptions near 155.
+const TITLE = "Huckit: a macOS terminal for many Claude Code sessions";
 const DESCRIPTION =
-  "Huckit is a macOS terminal for running many Claude Code sessions at once. Tabs group by project folder, show what each Claude is doing, and fork into a new tab with one key.";
+  "A macOS terminal for running many Claude Code sessions at once. See which Claude needs you, keep tabs sorted by project, and fork a session with one key.";
+const IMAGE_ALT =
+  "The Huckit logo beside a Huckit window: Claude sessions grouped by project folder in the sidebar, with Claude editing code in the open tab.";
 
 export function meta({}: Route.MetaArgs) {
+  // Social cards need absolute URLs. __SITE_URL__ is empty only in local builds.
+  const url = `${__SITE_URL__}/`;
   const image = `${__SITE_URL__}/og.png`;
   return [
     { title: TITLE },
     { name: "description", content: DESCRIPTION },
+    ...(__SITE_URL__ ? [{ tagName: "link", rel: "canonical", href: url }] : []),
     { property: "og:type", content: "website" },
+    { property: "og:site_name", content: "Huckit" },
     { property: "og:title", content: TITLE },
     { property: "og:description", content: DESCRIPTION },
     { property: "og:image", content: image },
     { property: "og:image:width", content: "1200" },
     { property: "og:image:height", content: "630" },
-    ...(__SITE_URL__ ? [{ property: "og:url", content: `${__SITE_URL__}/` }] : []),
+    { property: "og:image:alt", content: IMAGE_ALT },
+    ...(__SITE_URL__ ? [{ property: "og:url", content: url }] : []),
     { name: "twitter:card", content: "summary_large_image" },
+    { name: "twitter:title", content: TITLE },
+    { name: "twitter:description", content: DESCRIPTION },
     { name: "twitter:image", content: image },
+    { name: "twitter:image:alt", content: IMAGE_ALT },
+    {
+      // Describes Huckit to search engines as a free macOS app: platform, version, download.
+      "script:ld+json": {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        name: "Huckit",
+        description: DESCRIPTION,
+        applicationCategory: "DeveloperApplication",
+        operatingSystem: "macOS 12 or later (Apple silicon)",
+        softwareVersion: VERSION,
+        downloadUrl: DMG_URL,
+        releaseNotes: RELEASE_URL,
+        sameAs: REPO,
+        offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+        ...(__SITE_URL__
+          ? {
+              url,
+              image,
+              screenshot: `${__SITE_URL__}/screenshots/Huckit-Multiple-Claude-Session-Management.png`,
+            }
+          : {}),
+      },
+    },
   ];
 }
 

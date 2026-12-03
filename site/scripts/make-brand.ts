@@ -88,6 +88,8 @@ function render(name: string, width: number, height: number, html: string) {
       "--headless=new",
       "--disable-gpu",
       "--hide-scrollbars",
+      // Wait for web fonts and images before capturing.
+      "--virtual-time-budget=3000",
       "--default-background-color=00000000",
       `--window-size=${width},${height}`,
       `--screenshot=${out}`,
@@ -124,14 +126,26 @@ ico.writeUInt32LE(png32.length, 14);
 ico.writeUInt32LE(22, 18); // offset of the image
 writeFileSync(join(PUBLIC, "favicon.ico"), Buffer.concat([ico, png32]));
 
-// The social card: the lockup on the app's near-black, with the one-line pitch.
+// The social card: the hero's headline in Archivo beside the hero screenshot,
+// which runs off the right and bottom edges so the sidebar reads at card size.
+const ARCHIVO = new URL("../node_modules/@fontsource-variable/archivo/files/", import.meta.url).href;
+const SHOT = new URL("../public/screenshots/Huckit-Multiple-Claude-Session-Management.png", import.meta.url).href;
 const og = render(
   "og",
   1200,
   630,
-  `<div style="width:1200px;height:630px;box-sizing:border-box;background:radial-gradient(120% 90% at 50% 0%, #1c1d19 0%, ${INK} 60%);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:56px;font-family:-apple-system,'Helvetica Neue',sans-serif">
-    ${svg(LOCKUP_VIEWBOX, lockup(LIME, PAPER), ` width="720" style="display:block"`)}
-    <div style="color:#a3a49a;font-size:38px;letter-spacing:-0.01em">A macOS terminal for running many Claude Code sessions at once.</div>
+  `<style>
+    @font-face { font-family: Archivo; font-weight: 100 900; font-style: normal; src: url(${ARCHIVO}archivo-latin-wght-normal.woff2); }
+    @font-face { font-family: Archivo; font-weight: 100 900; font-style: italic; src: url(${ARCHIVO}archivo-latin-wght-italic.woff2); }
+  </style>
+  <div style="position:relative;width:1200px;height:630px;overflow:hidden;background:radial-gradient(90% 120% at 0% 0%, #1c1d19 0%, ${INK} 65%);font-family:Archivo,sans-serif">
+    <div style="position:absolute;right:-180px;top:40px;width:820px;height:600px;border-radius:50%;background:rgb(206 249 50 / 0.09);filter:blur(80px)"></div>
+    <img src="${SHOT}" style="position:absolute;left:560px;top:52px;width:800px;display:block">
+    <div style="position:absolute;left:68px;top:64px;bottom:64px;width:470px;display:flex;flex-direction:column;justify-content:space-between">
+      ${svg(LOCKUP_VIEWBOX, lockup(LIME, PAPER), ` width="250" style="display:block"`)}
+      <div style="color:${PAPER};font-size:68px;line-height:0.98;font-weight:800;font-style:italic;letter-spacing:-0.025em">Every Claude session, <span style="color:${LIME}">sorted by project.</span></div>
+      <div style="color:#a3a49a;font-size:27px;line-height:1.3">A macOS terminal for running many Claude Code sessions at once.</div>
+    </div>
   </div>`,
 );
 writeFileSync(join(PUBLIC, "og.png"), og);
