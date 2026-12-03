@@ -119,6 +119,33 @@ pub fn encode_key(key: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// A ⌘ key for Huckit's editor, which reads ⌘ as the Super modifier: CSI-u
+/// for characters and modified CSI for arrows, as the kitty keyboard
+/// protocol sends them. Other programs never get these.
+pub fn encode_super(key: Key, m: Modifiers) -> Option<Vec<u8>> {
+    let param = 9 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+    let csi = |c: char| format!("\x1b[1;{param}{c}").into_bytes();
+    let code = |n: u32| format!("\x1b[{n};{param}u").into_bytes();
+    Some(match key {
+        Key::ArrowUp => csi('A'),
+        Key::ArrowDown => csi('B'),
+        Key::ArrowRight => csi('C'),
+        Key::ArrowLeft => csi('D'),
+        Key::Home => csi('H'),
+        Key::End => csi('F'),
+        Key::Backspace => code(127),
+        Key::Delete => format!("\x1b[3;{param}~").into_bytes(),
+        Key::Enter => code(13),
+        Key::Tab => code(9),
+        Key::Slash => code('/' as u32),
+        Key::Comma => code(',' as u32),
+        Key::Period => code('.' as u32),
+        Key::Semicolon => code(';' as u32),
+        Key::Backslash => code('\\' as u32),
+        _ => code(letter(key).or_else(|| digit(key))? as u32),
+    })
+}
+
 pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         // Strip anything that would end the paste early.
@@ -214,6 +241,15 @@ mod tests {
         });
         assert_eq!(encode_key(Key::T, cmd, TermMode::empty()), None);
         assert_eq!(key(Key::ArrowLeft, cmd), [0x01]);
+    }
+
+    #[test]
+    fn super_keys() {
+        assert_eq!(encode_super(Key::S, NONE).unwrap(), b"\x1b[115;9u");
+        assert_eq!(encode_super(Key::Z, mods(|m| m.shift = true)).unwrap(), b"\x1b[122;10u");
+        assert_eq!(encode_super(Key::ArrowUp, NONE).unwrap(), b"\x1b[1;9A");
+        assert_eq!(encode_super(Key::Backspace, NONE).unwrap(), b"\x1b[127;9u");
+        assert_eq!(encode_super(Key::F5, NONE), None);
     }
 
     #[test]

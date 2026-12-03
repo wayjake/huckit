@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn finds_urls_in_text() {
-        assert_eq!(urls("see https://github.com/wayjake/nu-shell/releases now"), ["https://github.com/wayjake/nu-shell/releases"]);
+        assert_eq!(urls("see https://github.com/wayjake/huckit/releases now"), ["https://github.com/wayjake/huckit/releases"]);
         assert_eq!(urls("http://localhost:5173/app?x=1&y=2#top"), ["http://localhost:5173/app?x=1&y=2#top"]);
         assert_eq!(urls("open file:///Users/me/a.txt"), ["file:///Users/me/a.txt"]);
         assert_eq!(urls("two: https://a.dev, https://b.dev."), ["https://a.dev", "https://b.dev"]);

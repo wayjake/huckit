@@ -1,11 +1,11 @@
 //! Launching Claude Code sessions, and hearing back from them.
 //!
-//! Every Claude that nu-shell starts gets a session ID we pick, so forking is
+//! Every Claude that Huckit starts gets a session ID we pick, so forking is
 //! just `claude --resume <parent> --fork-session --session-id <child>`.
 //!
 //! We also pass a `--settings` layer with hooks. Each hook writes its JSON
 //! payload to `<hooks dir>/<tab uuid>.<Event>.json`, with the tab found through
-//! the `NU_SHELL_TAB_ID` env var that every tab's shell inherits. That tells us
+//! the `HUCKIT_TAB_ID` env var that every tab's shell inherits. That tells us
 //! the live session ID (it changes on `/clear`) and whether Claude is working,
 //! finished, or waiting on the user.
 
@@ -14,8 +14,8 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-pub const TAB_ENV: &str = "NU_SHELL_TAB_ID";
-pub const HOOKS_ENV: &str = "NU_SHELL_HOOKS";
+pub const TAB_ENV: &str = "HUCKIT_TAB_ID";
+pub const HOOKS_ENV: &str = "HUCKIT_HOOKS";
 
 /// Hook events we listen to, and what each one means for the tab.
 const EVENTS: [(&str, AgentStatus); 6] = [
@@ -46,8 +46,9 @@ pub enum ClaudeLaunch {
     New,
     /// Fork a session. With no parent ID we fall back to `--continue`, which
     /// forks the most recent conversation in the folder. That covers a
-    /// `claude` the user typed by hand, which never reported its ID.
-    Fork { parent: Option<String> },
+    /// `claude` the user typed by hand, which never reported its ID. A name,
+    /// if given, is what Claude calls the session (`--name`).
+    Fork { parent: Option<String>, name: Option<String> },
     Resume { session: String },
 }
 
@@ -57,14 +58,14 @@ impl ClaudeLaunch {
     pub fn args(&self, session: &str) -> Vec<String> {
         let mut args: Vec<String> = match self {
             ClaudeLaunch::New => vec!["--session-id".into(), session.into()],
-            ClaudeLaunch::Fork { parent: Some(parent) } => vec![
+            ClaudeLaunch::Fork { parent: Some(parent), .. } => vec![
                 "--resume".into(),
                 parent.clone(),
                 "--fork-session".into(),
                 "--session-id".into(),
                 session.into(),
             ],
-            ClaudeLaunch::Fork { parent: None } => vec![
+            ClaudeLaunch::Fork { parent: None, .. } => vec![
                 "--continue".into(),
                 "--fork-session".into(),
                 "--session-id".into(),
@@ -72,6 +73,10 @@ impl ClaudeLaunch {
             ],
             ClaudeLaunch::Resume { session } => vec!["--resume".into(), session.clone()],
         };
+        if let ClaudeLaunch::Fork { name: Some(name), .. } = self {
+            args.push("--name".into());
+            args.push(name.clone());
+        }
         args.push("--settings".into());
         args.push(hook_settings());
         args
@@ -167,14 +172,22 @@ mod tests {
 
     #[test]
     fn fork_args_pick_the_child_id() {
-        let args = ClaudeLaunch::Fork { parent: Some("A".into()) }.args("B");
+        let args = ClaudeLaunch::Fork { parent: Some("A".into()), name: None }.args("B");
         assert_eq!(&args[..5], ["--resume", "A", "--fork-session", "--session-id", "B"]);
         assert_eq!(args[5], "--settings");
     }
 
     #[test]
+    fn named_fork_passes_the_name() {
+        let args = ClaudeLaunch::Fork { parent: Some("A".into()), name: Some("try it's way".into()) }.args("B");
+        assert_eq!(&args[5..7], ["--name", "try it's way"]);
+        let line = ClaudeLaunch::Fork { parent: Some("A".into()), name: Some("it's".into()) }.command_line("B");
+        assert!(line.contains(r"'--name' 'it'\''s'"), "{line}");
+    }
+
+    #[test]
     fn fork_without_parent_continues() {
-        let args = ClaudeLaunch::Fork { parent: None }.args("B");
+        let args = ClaudeLaunch::Fork { parent: None, name: None }.args("B");
         assert_eq!(&args[..4], ["--continue", "--fork-session", "--session-id", "B"]);
     }
 
@@ -191,13 +204,13 @@ mod tests {
         let v: Value = serde_json::from_str(&hook_settings()).unwrap();
         for (event, _) in EVENTS {
             let cmd = v["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
-            assert!(cmd.contains(&format!("$NU_SHELL_TAB_ID.{event}.json")), "{cmd}");
+            assert!(cmd.contains(&format!("$HUCKIT_TAB_ID.{event}.json")), "{cmd}");
         }
     }
 
     #[test]
     fn hook_state_uses_latest_event() {
-        let dir = std::env::temp_dir().join(format!("nu-shell-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("huckit-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("t.SessionStart.json"), r#"{"session_id":"s1"}"#).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -214,7 +227,7 @@ mod tests {
 
     #[test]
     fn transcript_path_encoding() {
-        let p = transcript_path(Path::new("/Users/me/Work/nu-shell"), "id").unwrap();
-        assert!(p.ends_with(".claude/projects/-Users-me-Work-nu-shell/id.jsonl"));
+        let p = transcript_path(Path::new("/Users/me/Work/huckit"), "id").unwrap();
+        assert!(p.ends_with(".claude/projects/-Users-me-Work-huckit/id.jsonl"));
     }
 }

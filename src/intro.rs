@@ -7,7 +7,7 @@ use crate::theme;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const STEPS: usize = 3;
-const FEEDBACK: &str = "github.com/wayjake/nu-shell/issues";
+const FEEDBACK: &str = "github.com/wayjake/huckit/issues";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
@@ -51,7 +51,7 @@ struct Card {
 
 const CARDS: [Card; STEPS] = [
     Card {
-        title: "Welcome to nu-shell",
+        title: "Welcome to Huckit",
         notice: true,
         lines: &[plain(
             "A terminal for running many Claude Code sessions, grouped by the project folder they're in.",
@@ -62,6 +62,7 @@ const CARDS: [Card; STEPS] = [
         notice: false,
         lines: &[
             key("⌘T", "A new shell in this folder."),
+            key("⌘N", "A new shell in another folder. Recent ones come first, or type to search."),
             key("⌘1–9", "Jump to a folder. Tabs group under the project they're in."),
             key("⌃Tab", "Next folder. ⌘⇧] and ⌘⇧[ move between tabs in one folder."),
             plain("cd into another project and the tab moves with you in the sidebar."),
@@ -72,7 +73,7 @@ const CARDS: [Card; STEPS] = [
         notice: false,
         lines: &[
             key("⌘E", "Start Claude Code in this folder. It needs the claude command on your PATH."),
-            key("⌘D", "Fork the current session into a new tab. The conversation carries over."),
+            key("⌘D", "Fork the current session into a new tab, and name it. The conversation carries over."),
             key("⌘P", "List every prompt you've sent this session, to find where you asked something."),
             plain("Shift+Enter starts a new line in Claude without sending."),
         ],

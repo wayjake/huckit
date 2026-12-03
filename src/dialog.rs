@@ -1,0 +1,248 @@
+//! Small windows that ask something before a tab opens: which folder a new
+//! tab goes in (⌘N), and what to call a fork (⌘D). Also renaming a tab.
+//!
+//! While one is open the terminal gets no keys. Enter, Esc, the arrows and
+//! Tab are taken here before the text field sees them, so a single-line
+//! field doesn't drop focus on Enter or hand it on with Tab.
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align2, Color32, EventFilter, FontId, Key, Margin, Modifiers, Order, RichText, Sense, Stroke, Vec2,
+};
+
+use crate::picker::Picker;
+use crate::theme;
+
+const WIDTH: f32 = 520.0;
+/// Every key goes to the field (and so to us), none to egui's focus moves.
+const KEEP_FOCUS: EventFilter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+
+pub enum Outcome<T> {
+    Open,
+    Cancel,
+    Done(T),
+}
+
+struct Keys {
+    escape: bool,
+    enter: bool,
+    cmd_enter: bool,
+    up: bool,
+    down: bool,
+    tab: bool,
+}
+
+fn take_keys(ctx: &egui::Context) -> Keys {
+    ctx.input_mut(|i| Keys {
+        escape: i.consume_key(Modifiers::NONE, Key::Escape),
+        // Before plain Enter, which would also match ⌘Enter's key.
+        cmd_enter: i.consume_key(Modifiers::COMMAND, Key::Enter),
+        enter: i.consume_key(Modifiers::NONE, Key::Enter),
+        up: i.consume_key(Modifiers::NONE, Key::ArrowUp),
+        down: i.consume_key(Modifiers::NONE, Key::ArrowDown),
+        tab: i.consume_key(Modifiers::NONE, Key::Tab),
+    })
+}
+
+/// A card over a dimmed window. Clicking the dimmed part cancels.
+fn modal<R>(ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, bool) {
+    let screen = ctx.content_rect();
+    let outside = egui::Area::new(egui::Id::unique("dialog-backdrop"))
+        .order(Order::Foreground)
+        .anchor(Align2::LEFT_TOP, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            resp.clicked()
+        })
+        .inner;
+    let inner = egui::Area::new(egui::Id::unique("dialog-card"))
+        .order(Order::Tooltip)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, (screen.height() * 0.14).max(40.0)))
+        .show(ctx, |ui| {
+            ui.set_width(WIDTH.min(screen.width() - 40.0));
+            egui::Frame::new()
+                .fill(theme::SIDEBAR_BG)
+                .stroke(Stroke::new(1.0, theme::SIDEBAR_ACTIVE))
+                .corner_radius(12)
+                .inner_margin(Margin::same(16))
+                .show(ui, add)
+                .inner
+        })
+        .inner;
+    (inner, outside)
+}
+
+/// The text field every dialog starts with. It keeps the focus for as long
+/// as the dialog is open.
+fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, cursor_to_end: bool) {
+    let mut output = egui::TextEdit::singleline(text)
+        .hint_text(RichText::new(hint).color(theme::MUTED))
+        .font(FontId::proportional(15.0))
+        .text_color(theme::TEXT)
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 8))
+        .background_color(theme::rgb(theme::BG))
+        .event_filter(KEEP_FOCUS)
+        .show(ui);
+    output.response.request_focus();
+    if cursor_to_end {
+        let end = egui::text::CCursor::new(text.chars().count());
+        output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        output.state.store(ui.ctx(), output.response.id);
+    }
+}
+
+fn heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(13.0).strong().color(theme::TEXT));
+    ui.add_space(8.0);
+}
+
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(text).small().color(theme::MUTED));
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).small().strong().color(theme::MUTED));
+    ui.add_space(2.0);
+}
+
+/// Pick a folder. Done gives the folder, and whether to start Claude there
+/// (⌘Enter) rather than a shell.
+pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, bool)> {
+    let keys = take_keys(ctx);
+    if keys.escape {
+        return Outcome::Cancel;
+    }
+    if keys.up {
+        picker.select(-1);
+    }
+    if keys.down {
+        picker.select(1);
+    }
+    let completed = keys.tab && picker.complete();
+    if keys.enter || keys.cmd_enter {
+        return match picker.chosen() {
+            Some(dir) => Outcome::Done((dir, keys.cmd_enter)),
+            None => Outcome::Open,
+        };
+    }
+    let moved = keys.up || keys.down;
+
+    let (clicked, outside) = modal(ctx, |ui| {
+        heading(ui, "New tab in…");
+        field(ui, &mut picker.query, "Search folders, or type a path like ~/Work/", completed);
+        picker.refresh();
+
+        let mut clicked = None;
+        egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+            let filtering = !picker.query.trim().is_empty();
+            let first_found = picker.first_found();
+            if picker.entries.is_empty() {
+                ui.add_space(8.0);
+                let text = match picker.chosen() {
+                    Some(dir) => format!("No folders inside. Enter opens {}", picker.display(&dir)),
+                    None => "No folders match".into(),
+                };
+                ui.label(RichText::new(text).color(theme::MUTED));
+            }
+            for (i, entry) in picker.entries.iter().enumerate() {
+                if !filtering && i == 0 && entry.recent {
+                    section(ui, "RECENT");
+                }
+                if !filtering && Some(i) == first_found {
+                    section(ui, "HOME");
+                }
+                let selected = i == picker.selected;
+                let resp = row(ui, &picker.display(&entry.path), entry.recent && filtering, selected);
+                if selected && moved {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    clicked = Some(entry.path.clone());
+                }
+            }
+        });
+        hint(ui, "↑↓ choose   Tab look inside   ⏎ shell   ⌘⏎ Claude   Esc cancel");
+        clicked
+    });
+    match (clicked, outside) {
+        (Some(dir), _) => Outcome::Done((dir, false)),
+        (None, true) => Outcome::Cancel,
+        _ => Outcome::Open,
+    }
+}
+
+/// One folder in the list: its name, then where it is.
+fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 5.0, theme::SIDEBAR_ACTIVE);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 5.0, theme::SIDEBAR_HOVER);
+    }
+    let (parent, name) = match shown.rsplit_once('/') {
+        Some((parent, name)) if !name.is_empty() => (format!("{parent}/"), name.to_string()),
+        _ => (String::new(), shown.to_string()),
+    };
+    let name_color = if selected { theme::TEXT } else { Color32::from_gray(0xb8) };
+    let name_galley = painter.layout_no_wrap(name, FontId::proportional(13.5), name_color);
+    let y = rect.center().y;
+    let x = rect.left() + 10.0;
+    painter.galley(egui::pos2(x, y - name_galley.size().y / 2.0), name_galley.clone(), name_color);
+    let right = rect.right() - if recent_tag { 60.0 } else { 10.0 };
+    let mut job = egui::text::LayoutJob::single_section(
+        parent,
+        egui::TextFormat::simple(FontId::proportional(12.0), theme::MUTED),
+    );
+    let left = x + name_galley.size().x + 10.0;
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
+    let galley = painter.layout_job(job);
+    painter.galley(egui::pos2(left, y - galley.size().y / 2.0), galley, theme::MUTED);
+    if recent_tag {
+        painter.text(rect.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, "recent", FontId::proportional(11.0), theme::MUTED);
+    }
+    resp
+}
+
+/// Ask for a name. `action` labels the button ("Fork", "Rename").
+pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, action: &str, text: &mut String) -> Outcome<()> {
+    let keys = take_keys(ctx);
+    if keys.escape {
+        return Outcome::Cancel;
+    }
+    if keys.enter || keys.cmd_enter {
+        return Outcome::Done(());
+    }
+    let ((ok, cancel), outside) = modal(ctx, |ui| {
+        heading(ui, title);
+        field(ui, text, placeholder, false);
+        ui.add_space(6.0);
+        ui.label(RichText::new(note).size(12.0).color(theme::MUTED));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::SIDEBAR_BG)).fill(theme::CLAUDE)).clicked();
+                let cancel = ui.button("Cancel").clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("⏎ {}   Esc cancel", action.to_lowercase())).small().color(theme::MUTED));
+                });
+                (ok, cancel)
+            })
+            .inner
+        })
+        .inner
+    });
+    if ok {
+        Outcome::Done(())
+    } else if cancel || outside {
+        Outcome::Cancel
+    } else {
+        Outcome::Open
+    }
+}

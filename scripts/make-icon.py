@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw the nu-shell app icon as a 1024px PNG, using only the standard library.
+"""Draw the Huckit app icon as a 1024px PNG, using only the standard library.
 
 A dark rounded square with an orange prompt chevron and a light cursor bar.
 Usage: make-icon.py OUT.png

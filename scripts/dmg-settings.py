@@ -1,6 +1,6 @@
-# dmgbuild settings for nu-shell's install disk image. Used by make-dmg.sh:
+# dmgbuild settings for Huckit's install disk image. Used by make-dmg.sh:
 #
-#   dmgbuild -s scripts/dmg-settings.py -D app=... -D background=... -D icon=... nu-shell out.dmg
+#   dmgbuild -s scripts/dmg-settings.py -D app=... -D background=... -D icon=... Huckit out.dmg
 #
 # Positions are in points from the top left of the window. They match the
 # arrow and text drawn by scripts/make-dmg-background.swift.

@@ -1,4 +1,4 @@
-// Draws the install window's background for nu-shell's disk image.
+// Draws the install window's background for Huckit's disk image.
 //
 //   swift scripts/make-dmg-background.swift OUT_DIR
 //
@@ -84,10 +84,10 @@ func draw(scale: CGFloat, to url: URL) {
 
     // Wordmark, top left.
     text(">", at: CGPoint(x: 30, y: 34), size: 24, weight: .bold, color: orange, mono: true)
-    text("nu-shell", at: CGPoint(x: 52, y: 34), size: 19, weight: .semibold, color: ink)
+    text("Huckit", at: CGPoint(x: 52, y: 34), size: 19, weight: .semibold, color: ink)
 
     // Headline.
-    text("Drag nu-shell into Applications", at: CGPoint(x: W / 2, y: 82), size: 22,
+    text("Drag Huckit into Applications", at: CGPoint(x: W / 2, y: 82), size: 22,
          weight: .semibold, color: ink, centered: true)
     text("A terminal for running many Claude Code sessions", at: CGPoint(x: W / 2, y: 110),
          size: 13, color: muted, centered: true)

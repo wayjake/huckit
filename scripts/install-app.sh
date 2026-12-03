@@ -1,15 +1,15 @@
 #!/bin/bash
-# Build nu-shell and install it as /Applications/nu-shell.app.
+# Build Huckit and install it as /Applications/Huckit.app.
 #
 #   scripts/install-app.sh                 # installs to /Applications
 #   APP_DIR=~/Applications scripts/install-app.sh
 #
-# Quit nu-shell before reinstalling; a running copy keeps its old binary.
+# Quit Huckit before reinstalling; a running copy keeps its old binary.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 APP_DIR="${APP_DIR:-/Applications}"
-BUNDLE="target/nu-shell.app"
+BUNDLE="target/Huckit.app"
 
 cargo build --release
 
@@ -30,12 +30,12 @@ fi
 
 scripts/bundle-app.sh "$BUNDLE"
 
-if pgrep -f "$APP_DIR/nu-shell.app/Contents/MacOS/nu-shell" >/dev/null; then
-  echo "nu-shell is running from $APP_DIR. Quit it (⌘Q) and run this again." >&2
+if pgrep -f "$APP_DIR/Huckit.app/Contents/MacOS/huckit" >/dev/null; then
+  echo "Huckit is running from $APP_DIR. Quit it (⌘Q) and run this again." >&2
   exit 1
 fi
-rm -rf "$APP_DIR/nu-shell.app"
-cp -R "$BUNDLE" "$APP_DIR/nu-shell.app"
+rm -rf "$APP_DIR/Huckit.app"
+cp -R "$BUNDLE" "$APP_DIR/Huckit.app"
 # Make Finder and the Dock pick up the new icon.
-touch "$APP_DIR/nu-shell.app"
-echo "Installed $APP_DIR/nu-shell.app"
+touch "$APP_DIR/Huckit.app"
+echo "Installed $APP_DIR/Huckit.app"
