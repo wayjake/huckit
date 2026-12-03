@@ -1,14 +1,14 @@
 #!/bin/bash
-# Build the install disk image for nu-shell: an Apple silicon app bundle in a
+# Build the install disk image for Huckit: an Apple silicon app bundle in a
 # .dmg, with an Applications shortcut and the install window's artwork.
 #
-#   scripts/make-dmg.sh      # writes target/release-dist/nu-shell-<version>-arm64.dmg
+#   scripts/make-dmg.sh      # writes target/release-dist/Huckit-<version>-arm64.dmg
 #
 # By default the app is ad-hoc signed and the image is not notarized, so macOS
 # asks once on first launch. For a public release, set both:
 #
 #   DEVELOPER_ID="Developer ID Application: Name (TEAMID)"   # signs app and image
-#   NOTARY_PROFILE=nu-shell                                   # a notarytool keychain profile
+#   NOTARY_PROFILE=huckit                                   # a notarytool keychain profile
 #
 # The profile is created once with `xcrun notarytool store-credentials`.
 # README → Install has the steps.
@@ -26,12 +26,12 @@ fi
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 DIST="target/release-dist"
-DMG="$DIST/nu-shell-$VERSION-arm64.dmg"
+DMG="$DIST/Huckit-$VERSION-arm64.dmg"
 mkdir -p "$DIST"
 
 cargo build --release
-if [ "$(lipo -archs target/release/nu-shell)" != arm64 ]; then
-  echo "target/release/nu-shell is not arm64 only." >&2
+if [ "$(lipo -archs target/release/huckit)" != arm64 ]; then
+  echo "target/release/huckit is not arm64 only." >&2
   exit 1
 fi
 
@@ -52,15 +52,15 @@ if [ ! -x target/dmg-venv/bin/dmgbuild ]; then
   target/dmg-venv/bin/pip install -q dmgbuild
 fi
 
-scripts/bundle-app.sh "$DIST/nu-shell.app"
+scripts/bundle-app.sh "$DIST/Huckit.app"
 
 rm -f "$DMG"
 target/dmg-venv/bin/dmgbuild \
   -s scripts/dmg-settings.py \
-  -D app="$PWD/$DIST/nu-shell.app" \
+  -D app="$PWD/$DIST/Huckit.app" \
   -D background="$PWD/assets/dmg-background.tiff" \
   -D icon="$PWD/assets/AppIcon.icns" \
-  "nu-shell" "$DMG"
+  "Huckit" "$DMG"
 
 hdiutil verify "$DMG" >/dev/null
 
@@ -76,7 +76,7 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
   # The app inside has to pass Gatekeeper's assessment too.
   mkdir -p "$DIST/mnt"
   hdiutil attach -nobrowse -readonly -mountpoint "$DIST/mnt" "$DMG" >/dev/null
-  spctl --assess --type execute --verbose=2 "$DIST/mnt/nu-shell.app"
+  spctl --assess --type execute --verbose=2 "$DIST/mnt/Huckit.app"
   hdiutil detach "$DIST/mnt" >/dev/null
 fi
 

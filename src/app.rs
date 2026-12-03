@@ -16,9 +16,11 @@ use eframe::egui::{
 };
 
 use crate::claude::{self, AgentStatus, ClaudeLaunch};
+use crate::dialog::{self, Outcome};
 use crate::input::{self, MouseButton};
 use crate::intro::{self, Choice};
 use crate::links;
+use crate::picker::{self, Picker};
 use crate::procinfo;
 use crate::prompts::{self, PromptLog};
 use crate::render::{self, Metrics};
@@ -38,16 +40,20 @@ const HEADER_HEIGHT: f32 = 30.0;
 const PAD: f32 = 8.0;
 const DEFAULT_FONT_SIZE: f32 = 13.0;
 const POLL_EVERY: Duration = Duration::from_millis(400);
+/// Recent folders kept for the ⌘N picker.
+const RECENT_MAX: usize = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
     Shell,
     Claude,
+    /// `huckit edit`, the text editor.
+    Editor,
 }
 
 struct Tab {
     id: u64,
-    /// Names this tab's hook files, and is exported as `NU_SHELL_TAB_ID`.
+    /// Names this tab's hook files, and is exported as `HUCKIT_TAB_ID`.
     uuid: String,
     session: Session,
     kind: TabKind,
@@ -63,6 +69,8 @@ struct Tab {
     /// What's in the foreground right now, e.g. "zsh", "claude", "npm".
     foreground: String,
     claude_running: bool,
+    /// Our own editor (`huckit edit`) is in the foreground, so ⌘ keys go to it.
+    editor_running: bool,
     status: Option<AgentStatus>,
     status_at: Option<SystemTime>,
     status_message: Option<String>,
@@ -73,6 +81,9 @@ struct Tab {
     expanded: bool,
     /// ...all of them, not just the latest few.
     all_prompts: bool,
+    /// A name you gave it (when forking, or with Rename), shown instead of
+    /// Claude's title or the running program.
+    name: Option<String>,
 }
 
 impl Tab {
@@ -86,6 +97,14 @@ impl Tab {
     }
 
     fn label(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        if self.editor_running {
+            // The editor titles the terminal "✎ <file>".
+            let name = self.title.as_deref().and_then(|t| t.strip_prefix("✎ ")).filter(|t| !t.is_empty());
+            return name.unwrap_or("edit").to_string();
+        }
         if self.claude_live() {
             // Claude titles the terminal "✳ <topic>", with the glyph animating
             // while it works. The sidebar icon already shows that state.
@@ -113,6 +132,16 @@ pub struct Start {
 enum Launch {
     Shell,
     Claude(ClaudeLaunch),
+    Editor,
+}
+
+/// A question asked before something happens.
+enum Dialog {
+    /// Which folder a new tab opens in (⌘N).
+    Folder(Picker),
+    /// What to call a fork of `tab` before it starts (⌘D), or a new name for
+    /// `tab` itself.
+    Name { tab: u64, text: String, fork: bool },
 }
 
 pub struct App {
@@ -158,6 +187,10 @@ pub struct App {
     confirm_restart: bool,
     /// An update is staged; quit so the helper can swap it in.
     restarting: bool,
+    /// The open dialog, if any. While one is open the terminal gets no input.
+    dialog: Option<Dialog>,
+    /// Folders tabs were opened in or moved to, most recent first.
+    recent_folders: Vec<PathBuf>,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -244,6 +277,8 @@ impl App {
             check_updates: true,
             confirm_restart: false,
             restarting: false,
+            dialog: None,
+            recent_folders: Vec::new(),
         };
 
         app.restore(state::load());
@@ -278,10 +313,11 @@ impl App {
             let parent = tab.forked_from.clone().filter(|p| p != "latest" && has_transcript(p));
             let refork = tab.claude_session.as_deref().is_some_and(|id| !has_transcript(id)) && parent.is_some();
             let launch = match &tab.claude_session {
+                _ if tab.editor => Launch::Editor,
                 Some(id) if has_transcript(id) => Launch::Claude(ClaudeLaunch::Resume { session: id.clone() }),
                 // A fork nobody typed into yet has no transcript of its own.
                 // Fork the parent again.
-                Some(_) if parent.is_some() => Launch::Claude(ClaudeLaunch::Fork { parent }),
+                Some(_) if parent.is_some() => Launch::Claude(ClaudeLaunch::Fork { parent, name: tab.name.clone() }),
                 _ => Launch::Shell,
             };
             let id = self.spawn(tab.cwd.clone(), launch);
@@ -290,6 +326,7 @@ impl App {
             {
                 t.forked_from = tab.forked_from.clone();
                 t.expanded = tab.expanded;
+                t.name = tab.name.clone();
                 // A re-fork gets a fresh time from spawn; a resumed fork keeps its own.
                 if !refork {
                     t.forked_at = tab.forked_at.clone();
@@ -302,19 +339,35 @@ impl App {
         }
         // After activating, which opens the active tab's folder again.
         self.collapsed_folders = saved.collapsed_folders;
+        // Restoring spawned every tab, which put their folders first in
+        // whatever order they came back. Keep the saved order instead.
+        let spawned = std::mem::take(&mut self.recent_folders);
+        self.recent_folders = saved.recent_folders.into_iter().filter(|p| p.is_dir()).collect();
+        for dir in spawned {
+            if !self.recent_folders.contains(&dir) {
+                self.recent_folders.push(dir);
+            }
+        }
+        self.recent_folders.truncate(RECENT_MAX);
     }
 
     fn spawn(&mut self, cwd: PathBuf, launch: Launch) -> Option<u64> {
         let uuid = uuid::Uuid::new_v4().to_string();
         let (kind, command, claude_session, forked_from) = match &launch {
             Launch::Shell => (TabKind::Shell, None, None, None),
+            // Quitting the editor closes the tab. If it can't start, the
+            // shell stays open with the error.
+            Launch::Editor => {
+                let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "huckit".into());
+                (TabKind::Editor, Some(format!("{} edit || exec \"$SHELL\" -l", claude::sh_quote(&exe))), None, None)
+            }
             Launch::Claude(cl) => {
                 let session_id = match cl {
                     ClaudeLaunch::Resume { session } => session.clone(),
                     _ => uuid::Uuid::new_v4().to_string(),
                 };
                 let parent = match cl {
-                    ClaudeLaunch::Fork { parent } => parent.clone().or_else(|| Some("latest".into())),
+                    ClaudeLaunch::Fork { parent, .. } => parent.clone().or_else(|| Some("latest".into())),
                     _ => None,
                 };
                 (TabKind::Claude, Some(cl.command_line(&session_id)), Some(session_id), parent)
@@ -347,6 +400,7 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let group = state::group_root(&cwd);
+        let cwd_for_recent = cwd.clone();
         self.tabs.push(Tab {
             id,
             uuid,
@@ -360,6 +414,7 @@ impl App {
             forked_from,
             foreground: procinfo::short_name(&session::user_shell()),
             claude_running: kind == TabKind::Claude,
+            editor_running: kind == TabKind::Editor,
             status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
             status_at: None,
             status_message: None,
@@ -367,7 +422,9 @@ impl App {
             title: None,
             expanded: true,
             all_prompts: false,
+            name: None,
         });
+        picker::remember(&mut self.recent_folders, &cwd_for_recent, RECENT_MAX);
         if !self.folder_order.contains(&group) {
             self.folder_order.push(group);
         }
@@ -461,26 +518,117 @@ impl App {
         self.spawn(cwd, Launch::Shell);
     }
 
+    fn new_editor(&mut self) {
+        let cwd = self.current_cwd();
+        self.spawn(cwd, Launch::Editor);
+    }
+
     fn new_claude(&mut self) {
         let cwd = self.current_cwd();
         self.spawn(cwd, Launch::Claude(ClaudeLaunch::New));
     }
 
-    fn fork_active(&mut self) {
+    /// ⌘D: ask what to call a fork of the active session, then fork it.
+    fn ask_fork(&mut self) {
         let Some(tab) = self.active_tab() else { return };
         if !tab.is_claude() {
             self.toast("No Claude session in this tab to fork. ⌘E starts one.".into());
             return;
         }
+        let id = tab.id;
+        self.open_dialog(Dialog::Name { tab: id, text: String::new(), fork: true });
+    }
+
+    /// Fork tab `id` into a new tab. An empty name leaves naming to Claude.
+    fn fork_tab(&mut self, id: u64, name: Option<String>) {
+        // It may have closed while the dialog was up.
+        let Some(tab) = self.tab(id).filter(|t| t.is_claude()) else {
+            self.toast("That session closed before it could fork".into());
+            return;
+        };
         // A hand-typed `claude` never reported its ID; `--continue` forks the
         // most recent conversation in the folder instead.
         let parent = tab.claude_session.clone();
         let cwd = tab.cwd.clone();
         let parent_label = tab.label();
-        if let Some(id) = self.spawn(cwd, Launch::Claude(ClaudeLaunch::Fork { parent })) {
+        let launch = Launch::Claude(ClaudeLaunch::Fork { parent, name: name.clone() });
+        if let Some(child) = self.spawn(cwd, launch) {
+            if let Some(t) = self.tab_mut(child) {
+                t.name = name;
+            }
             self.toast(format!("Forked “{parent_label}”"));
-            let _ = id;
         }
+    }
+
+    /// ⌘N: a new shell in a folder you pick.
+    fn ask_folder(&mut self) {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+        self.open_dialog(Dialog::Folder(Picker::new(self.recent_folders.clone(), home)));
+    }
+
+    fn ask_rename(&mut self, id: u64) {
+        let text = self.tab(id).and_then(|t| t.name.clone()).unwrap_or_default();
+        self.open_dialog(Dialog::Name { tab: id, text, fork: false });
+    }
+
+    fn open_dialog(&mut self, dialog: Dialog) {
+        // The intro is up; one thing at a time.
+        if self.intro.is_some() {
+            return;
+        }
+        // A jump in progress would keep paging the terminal behind it.
+        self.seek = None;
+        self.dialog = Some(dialog);
+    }
+
+    /// Draws the open dialog and acts on its answer.
+    fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut open) = self.dialog.take() else { return };
+        match &mut open {
+            Dialog::Folder(picker) => match dialog::folder(ctx, picker) {
+                Outcome::Open => {}
+                Outcome::Cancel => return,
+                Outcome::Done((dir, claude)) => {
+                    let launch = if claude { Launch::Claude(ClaudeLaunch::New) } else { Launch::Shell };
+                    self.spawn(dir, launch);
+                    return;
+                }
+            },
+            Dialog::Name { tab, text, fork } => {
+                let Some(label) = self.tab(*tab).map(Tab::label) else { return };
+                let (title, note, placeholder, action) = if *fork {
+                    (
+                        format!("Fork “{}”", truncate(&label, 48)),
+                        "The fork starts with this conversation, in a new tab. Name it, or leave it empty and Claude will.",
+                        "Name this fork",
+                        "Fork",
+                    )
+                } else {
+                    (
+                        format!("Rename “{}”", truncate(&label, 48)),
+                        "Leave it empty to go back to the name it would have had.",
+                        "Name this tab",
+                        "Rename",
+                    )
+                };
+                match dialog::name(ctx, &title, note, placeholder, action, text) {
+                    Outcome::Open => {}
+                    Outcome::Cancel => return,
+                    Outcome::Done(()) => {
+                        let name = Some(text.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty());
+                        let id = *tab;
+                        if *fork {
+                            self.fork_tab(id, name);
+                        } else if let Some(t) = self.tab_mut(id) {
+                            t.name = name;
+                            self.mark_dirty();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        self.dialog = Some(open);
     }
 
     // ---- folders ---------------------------------------------------------
@@ -554,8 +702,14 @@ impl App {
     /// Refresh what we know about every tab: its directory, what's running in
     /// it, what its Claude last reported, and whether it exited.
     fn poll(&mut self) {
+        // The editor is this same binary, run as `huckit edit`.
+        let self_exe = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
         let mut exited = Vec::new();
         let mut regrouped = false;
+        let mut moved_to: Vec<PathBuf> = Vec::new();
         let mut session_changed = false;
         let window_focused = self.window_focused;
         let active = self.active;
@@ -567,7 +721,11 @@ impl App {
             if let Some(cwd) = procinfo::cwd_of(tab.session.pid)
                 && cwd != tab.cwd
             {
-                tab.group = state::group_root(&cwd);
+                let group = state::group_root(&cwd);
+                if group != tab.group {
+                    moved_to.push(group.clone());
+                }
+                tab.group = group;
                 tab.cwd = cwd;
                 regrouped = true;
             }
@@ -575,6 +733,7 @@ impl App {
             let fg = procinfo::foreground_pgid(tab.session.master_fd).and_then(procinfo::exe_path);
             if let Some(path) = fg {
                 tab.claude_running = procinfo::is_claude_exe(&path);
+                tab.editor_running = self_exe.as_deref() == Some(path.as_str());
                 tab.foreground = procinfo::short_name(&path);
             }
 
@@ -607,6 +766,9 @@ impl App {
         for id in exited {
             self.close(id);
         }
+        for dir in moved_to {
+            picker::remember(&mut self.recent_folders, &dir, RECENT_MAX);
+        }
         if snapshot::take_request() {
             self.write_snapshot_text();
             self.snapshot_frames = 10;
@@ -632,11 +794,13 @@ impl App {
                 let active = if self.active == Some(id) { " (active)" } else { "" };
                 let log = self.prompt_logs.get(&id);
                 out.push_str(&format!(
-                    "=== {} / {}{active}  kind={:?} fg={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={}\n",
+                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={}\n",
                     state::folder_name(&folder),
                     tab.label(),
+                    tab.name,
                     tab.kind,
                     tab.foreground,
+                    tab.editor_running,
                     tab.claude_running,
                     tab.status,
                     tab.claude_session,
@@ -649,6 +813,17 @@ impl App {
             }
         }
         out.push_str(&format!("=== update phase={:?} dismissed={:?}\n", self.updater.phase, self.updater.dismissed));
+        let dialog = match &self.dialog {
+            None => "none".to_string(),
+            Some(Dialog::Folder(p)) => {
+                let shown: Vec<String> = p.entries.iter().take(12).map(|e| p.display(&e.path)).collect();
+                format!("folder query={:?} selected={} entries={shown:?}", p.query, p.selected)
+            }
+            Some(Dialog::Name { tab, text, fork }) => format!("name tab={tab} fork={fork} text={text:?}"),
+        };
+        out.push_str(&format!("=== dialog {dialog}\n"));
+        let recent: Vec<String> = self.recent_folders.iter().map(|p| state::tildify(p)).collect();
+        out.push_str(&format!("=== recent {recent:?}\n"));
         snapshot::write_text(&out);
     }
 
@@ -671,6 +846,8 @@ impl App {
                 forked_from: t.forked_from.clone(),
                 forked_at: t.forked_at.clone(),
                 expanded: t.expanded,
+                editor: t.editor_running,
+                name: t.name.clone(),
             })
             .collect();
         let active = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id));
@@ -682,6 +859,7 @@ impl App {
             sidebar_width: Some(self.sidebar_width),
             intro_seen: self.intro_seen,
             check_updates: Some(self.check_updates),
+            recent_folders: self.recent_folders.clone(),
         });
         self.dirty_since = None;
     }
@@ -705,8 +883,15 @@ impl App {
         match key {
             Key::T => self.new_shell(),
             Key::E => self.new_claude(),
-            Key::D => self.fork_active(),
+            Key::O => self.new_editor(),
+            Key::D => self.ask_fork(),
+            Key::N => self.ask_folder(),
             Key::P => self.toggle_prompts(),
+            // The editor asks about unsaved changes, then quits, which
+            // closes the tab.
+            Key::W if self.active_tab().is_some_and(|t| t.editor_running) => {
+                self.write_to_active(input::encode_super(Key::Q, Modifiers::NONE).unwrap_or_default());
+            }
             Key::W => {
                 if let Some(id) = self.active {
                     self.close(id);
@@ -768,6 +953,10 @@ impl App {
             self.intro_keys(ctx, events);
             return;
         }
+        if self.dialog.is_some() {
+            self.dialog_keys(ctx, events);
+            return;
+        }
         // Typing takes over from a jump still scrolling.
         if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_))) {
             self.seek = None;
@@ -780,6 +969,14 @@ impl App {
             match event {
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     if self.shortcut(ctx, *key, *modifiers) {
+                        skip_text = true;
+                        continue;
+                    }
+                    // ⌘ keys we don't use go to the editor, which knows them.
+                    if modifiers.mac_cmd && self.active_tab().is_some_and(|t| t.editor_running) {
+                        if let Some(bytes) = input::encode_super(*key, *modifiers) {
+                            self.write_to_active(bytes);
+                        }
                         skip_text = true;
                         continue;
                     }
@@ -796,15 +993,35 @@ impl App {
                 Event::Copy | Event::Cut => {
                     if let Some(text) = self.active_tab().and_then(|t| t.session.term.lock().selection_to_string()) {
                         ctx.copy_text(text);
+                    } else if self.active_tab().is_some_and(|t| t.editor_running) {
+                        // No terminal selection: the editor copies its own.
+                        let key = if matches!(event, Event::Cut) { Key::X } else { Key::C };
+                        self.write_to_active(input::encode_super(key, Modifiers::NONE).unwrap_or_default());
                     }
                 }
-                Event::WindowFocused(focused) => {
-                    self.window_focused = *focused;
-                    self.send_focus(self.active, *focused);
-                    if *focused && let Some(tab) = self.active_tab_mut() {
-                        tab.unseen = false;
-                    }
+                Event::WindowFocused(focused) => self.window_focus(*focused),
+                _ => {}
+            }
+        }
+    }
+
+    fn window_focus(&mut self, focused: bool) {
+        self.window_focused = focused;
+        self.send_focus(self.active, focused);
+        if focused && let Some(tab) = self.active_tab_mut() {
+            tab.unseen = false;
+        }
+    }
+
+    /// While a dialog is open its text field takes the typing, and nothing
+    /// reaches the shell. ⌘Q still quits.
+    fn dialog_keys(&mut self, ctx: &egui::Context, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::Key { key: Key::Q, pressed: true, modifiers, .. } if modifiers.mac_cmd => {
+                    self.shortcut(ctx, Key::Q, *modifiers);
                 }
+                Event::WindowFocused(focused) => self.window_focus(*focused),
                 _ => {}
             }
         }
@@ -848,6 +1065,7 @@ impl App {
         let mut folder_clicked: Option<PathBuf> = None;
         let mut close: Option<u64> = None;
         let mut fork: Option<u64> = None;
+        let mut rename: Option<u64> = None;
         let mut toggle: Option<u64> = None;
         let mut show_all: Option<u64> = None;
         let mut jump: Option<(u64, usize)> = None;
@@ -914,7 +1132,14 @@ impl App {
                     );
                     let text_color = if selected { theme::TEXT } else { Color32::from_gray(0xa8) };
                     let log = self.prompt_logs.get(&id);
-                    let prompts = log.filter(|l| !l.prompts.is_empty());
+                    // A fork lists only what was asked in it. The parent's
+                    // prompts it carries stay in the ⌘P panel. Each keeps its
+                    // index in the log, which is what a jump goes by.
+                    let forked_at = tab.forked_at.as_deref();
+                    let own: Vec<(usize, &prompts::Prompt)> = log
+                        .map(|l| l.prompts.iter().enumerate().filter(|(_, p)| !is_inherited(p, forked_at)).collect())
+                        .unwrap_or_default();
+                    let prompts = log.filter(|_| !own.is_empty());
                     // Leave room on the right for the unseen dot and the prompt count.
                     let right = 8.0 + if tab.unseen { 14.0 } else { 0.0 } + if prompts.is_some() && !tab.expanded { 20.0 } else { 0.0 };
                     let mut job = egui::text::LayoutJob::single_section(
@@ -927,13 +1152,13 @@ impl App {
                     if tab.unseen {
                         painter.circle_filled(rect.right_center() - Vec2::new(12.0, 0.0), 3.5, unseen_color(tab));
                     }
-                    if let Some(log) = prompts {
+                    if prompts.is_some() {
                         draw_disclosure(painter, rect.left_center() + Vec2::new(9.0, 0.0), tab.expanded);
                         if !tab.expanded {
                             painter.text(
                                 rect.right_center() - Vec2::new(if tab.unseen { 24.0 } else { 10.0 }, 0.0),
                                 Align2::RIGHT_CENTER,
-                                log.prompts.len().to_string(),
+                                own.len().to_string(),
                                 FontId::proportional(10.5),
                                 theme::MUTED,
                             );
@@ -972,9 +1197,8 @@ impl App {
                             None => format!("{model}\nfrom Claude's latest reply"),
                         });
                     }
-                    if let Some(log) = prompts.filter(|_| tab.expanded) {
-                        let forked_at = tab.forked_at.as_deref();
-                        let total = log.prompts.len();
+                    if prompts.is_some() && tab.expanded {
+                        let total = own.len();
                         let from = if tab.all_prompts { 0 } else { total.saturating_sub(TREE_LATEST) };
                         if from > 0 {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
@@ -990,7 +1214,7 @@ impl App {
                                 show_all = Some(id);
                             }
                         }
-                        for (i, prompt) in log.prompts.iter().enumerate().skip(from) {
+                        for (k, &(i, prompt)) in own.iter().enumerate().skip(from) {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::click());
                             let painter = ui.painter();
                             if resp.hovered() {
@@ -998,16 +1222,11 @@ impl App {
                             }
                             // Tree guide under the status icon.
                             let x = r.left() + 22.0;
-                            let last = i + 1 == total;
+                            let last = k + 1 == total;
                             let bottom = if last { r.center().y } else { r.bottom() };
                             painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, bottom)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
                             painter.line_segment([Pos2::new(x, r.center().y), Pos2::new(x + 6.0, r.center().y)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
-                            let inherited = is_inherited(prompt, forked_at);
-                            let color = match (resp.hovered(), inherited) {
-                                (true, _) => theme::TEXT,
-                                (false, true) => Color32::from_gray(0x60),
-                                (false, false) => Color32::from_gray(0x9a),
-                            };
+                            let color = if resp.hovered() { theme::TEXT } else { Color32::from_gray(0x9a) };
                             let first_line = prompt.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                             let mut job = egui::text::LayoutJob::single_section(
                                 first_line.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -1019,7 +1238,7 @@ impl App {
                             painter.galley(pos, galley, color);
 
                             let when = prompt.timestamp.as_deref().and_then(prompts::format_time).unwrap_or_default();
-                            let resp = resp.on_hover_text(format!("{}\n\n{when}{}  ·  click to jump there", truncate(&prompt.text, 400), if inherited { "  ·  from before the fork" } else { "" }));
+                            let resp = resp.on_hover_text(format!("{}\n\n{when}  ·  click to jump there", truncate(&prompt.text, 400)));
                             if resp.clicked() {
                                 jump = Some((id, i));
                             }
@@ -1033,8 +1252,11 @@ impl App {
                     }
                     let is_claude = tab.is_claude();
                     resp.context_menu(|ui| {
-                        if is_claude && ui.button("Fork session  ⌘D").clicked() {
+                        if is_claude && ui.button("Fork session…  ⌘D").clicked() {
                             fork = Some(id);
+                        }
+                        if ui.button("Rename…").clicked() {
+                            rename = Some(id);
                         }
                         if ui.button("Close  ⌘W").clicked() {
                             close = Some(id);
@@ -1073,7 +1295,10 @@ impl App {
         }
         if let Some(id) = fork {
             self.activate(id);
-            self.fork_active();
+            self.ask_fork();
+        }
+        if let Some(id) = rename {
+            self.ask_rename(id);
         }
         if let Some(id) = close {
             self.close(id);
@@ -1087,7 +1312,7 @@ impl App {
                 egui::Label::new(egui::RichText::new(format!("alpha {}", intro::VERSION)).small().color(theme::MUTED))
                     .sense(Sense::click()),
             )
-            .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/nu-shell/issues\nRight-click for updates.");
+            .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/huckit/issues\nRight-click for updates.");
         version.context_menu(|ui| {
             if ui.button("Check for updates now").clicked() {
                 self.updater.dismissed = None;
@@ -1105,13 +1330,19 @@ impl App {
             if ui.small_button("+ claude").on_hover_text("New Claude session here  ⌘E").clicked() {
                 self.new_claude();
             }
+            if ui.small_button("+ edit").on_hover_text("Edit files in this folder  ⌘O").clicked() {
+                self.new_editor();
+            }
+            if ui.small_button("+ folder…").on_hover_text("New tab in a folder you pick  ⌘N").clicked() {
+                self.ask_folder();
+            }
             let can_fork = self.active_tab().is_some_and(Tab::is_claude);
             if ui
                 .add_enabled(can_fork, egui::Button::new("fork").small())
                 .on_hover_text("Fork this Claude session into a new tab  ⌘D")
                 .clicked()
             {
-                self.fork_active();
+                self.ask_fork();
             }
             if ui
                 .add(egui::Button::new("prompts").small().selected(self.show_prompts))
@@ -1142,7 +1373,7 @@ impl App {
                     let detail = (self.confirm_restart && busy > 0).then(|| {
                         format!("Claude is working in {busy} tab{}. Restarting stops that turn.", if busy == 1 { "" } else { "s" })
                     });
-                    (Some(r.clone()), format!("nu-shell {} is available", r.version), detail)
+                    (Some(r.clone()), format!("Huckit {} is available", r.version), detail)
                 }
                 None => return,
             },
@@ -1524,7 +1755,10 @@ impl App {
         let mut hit = rect;
         hit.min.x += ui.style().interaction.resize_grab_radius_side;
         let resp = ui.interact(hit, id, Sense::click_and_drag());
-        resp.request_focus();
+        // A dialog's text field has the keyboard while it's open.
+        if self.dialog.is_none() {
+            resp.request_focus();
+        }
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 id,
@@ -1552,7 +1786,7 @@ impl App {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "⌘T new shell    ⌘E new Claude",
+                "⌘T new shell    ⌘N new tab in…    ⌘E new Claude    ⌘O edit files",
                 FontId::proportional(14.0),
                 theme::MUTED,
             );
@@ -1773,7 +2007,7 @@ impl App {
     fn update_window_title(&mut self, ctx: &egui::Context) {
         let title = match self.active_tab() {
             Some(tab) => format!("{} — {}", state::folder_name(&tab.group), tab.label()),
-            None => "nu-shell".into(),
+            None => "Huckit".into(),
         };
         if title != self.window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -1872,8 +2106,9 @@ impl eframe::App for App {
             let header = Rect::from_min_size(full.min, Vec2::new(full.width(), HEADER_HEIGHT));
             let body = Rect::from_min_max(Pos2::new(full.min.x, header.max.y), full.max);
             self.header(ui, header);
-            // While the intro is up, the terminal gets no input at all.
-            self.terminal(ui, body, if self.intro.is_some() { &[] } else { &events });
+            // While the intro or a dialog is up, the terminal gets no input at all.
+            let blocked = self.intro.is_some() || self.dialog.is_some();
+            self.terminal(ui, body, if blocked { &[] } else { &events });
             self.draw_toast(ui, body);
         });
 
@@ -1882,6 +2117,7 @@ impl eframe::App for App {
         {
             self.intro_choice(choice);
         }
+        self.show_dialog(&ctx);
 
         self.update_window_title(&ctx);
 
@@ -1920,6 +2156,9 @@ fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool) {
 
 fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    if tab.editor_running {
+        return ("✎".into(), theme::TEXT);
+    }
     if !tab.is_claude() {
         return ("$".into(), theme::MUTED);
     }
@@ -1939,7 +2178,7 @@ fn open_link(uri: &str) {
         return;
     }
     // Tests log the link instead of opening a browser on the user's screen.
-    if let Some(log) = std::env::var_os("NU_SHELL_OPEN_LOG") {
+    if let Some(log) = std::env::var_os("HUCKIT_OPEN_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
             let _ = writeln!(f, "{uri}");

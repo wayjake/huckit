@@ -1,8 +1,11 @@
 mod app;
 mod claude;
+mod dialog;
+mod editor;
 mod input;
 mod intro;
 mod links;
+mod picker;
 mod procinfo;
 mod prompts;
 mod render;
@@ -16,7 +19,7 @@ mod update;
 use std::path::PathBuf;
 
 /// Variables a parent terminal or Claude Code session sets that would confuse
-/// programs started inside nu-shell. Launched from inside Claude Code, a child
+/// programs started inside Huckit. Launched from inside Claude Code, a child
 /// `claude` would otherwise think it's nested, or stop saving its transcript.
 const INHERITED_ENV: &[&str] = &[
     "CLAUDECODE",
@@ -38,7 +41,7 @@ const INHERITED_ENV: &[&str] = &[
     "OLDPWD",
 ];
 
-pub const BACKGROUND_ENV: &str = "NU_SHELL_BACKGROUND";
+pub const BACKGROUND_ENV: &str = "HUCKIT_BACKGROUND";
 
 /// Prefixes of per-session markers Claude Code sets for its children.
 const INHERITED_ENV_PREFIXES: &[&str] =
@@ -59,22 +62,29 @@ fn main() -> eframe::Result {
         }
     }
 
-    // nu-shell [--claude] [dir]
+    // `huckit edit [path]` is the terminal text editor, run inside a tab.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "edit") {
+        std::process::exit(editor::main(&args[1..]));
+    }
+
+    // huckit [--claude] [dir]
     let mut start_claude = false;
     let mut start_dir = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--claude" | "-c" => start_claude = true,
             "--help" | "-h" => {
-                println!("usage: nu-shell [--claude] [dir]\n\nOpens a tab in dir (a Claude session with --claude).");
+                println!("usage: huckit [--claude] [dir]\n       huckit edit [path]\n\nOpens a tab in dir (a Claude session with --claude).\nedit runs the text editor in this terminal.");
                 return Ok(());
             }
             _ => start_dir = PathBuf::from(arg).canonicalize().ok().filter(|p| p.is_dir()),
         }
     }
     let start = app::Start { dir: start_dir, claude: start_claude };
+    state::migrate_from_nu_shell();
 
-    // NU_SHELL_BACKGROUND=1 opens the window without bringing nu-shell to the
+    // HUCKIT_BACKGROUND=1 opens the window without bringing Huckit to the
     // front, so a test copy doesn't take over the screen or the keyboard.
     let background = std::env::var(BACKGROUND_ENV).is_ok_and(|v| !v.is_empty() && v != "0");
     let event_loop_builder: Option<eframe::EventLoopBuilderHook> = background.then(|| {
@@ -88,7 +98,7 @@ fn main() -> eframe::Result {
         event_loop_builder,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_active(!background)
-            .with_title("nu-shell")
+            .with_title("Huckit")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([520.0, 320.0])
             .with_fullsize_content_view(true)
@@ -97,7 +107,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "nu-shell",
+        "Huckit",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))),
     )

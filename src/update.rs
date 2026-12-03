@@ -6,7 +6,7 @@
 //! list can lag far behind (alpha.2 was missing from it an hour after it was
 //! published), while the tags and the lookup by tag are current. Installing downloads its disk image, checks it against the
 //! SHA-256 GitHub reports, and copies the app next to the running one. A
-//! small helper script then waits for nu-shell to quit, swaps the bundles and
+//! small helper script then waits for Huckit to quit, swaps the bundles and
 //! opens the new one. Quitting saves the tabs, so they come back after the
 //! restart.
 //!
@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RELEASES_PAGE: &str = "https://github.com/wayjake/nu-shell/releases";
-const API: &str = "https://api.github.com/repos/wayjake/nu-shell";
+pub const RELEASES_PAGE: &str = "https://github.com/wayjake/huckit/releases";
+const API: &str = "https://api.github.com/repos/wayjake/huckit";
 /// Replaces the API base above, such as with a `file://` folder for tests that
 /// holds `tags` and `releases/tags/<tag>`.
-pub const URL_ENV: &str = "NU_SHELL_UPDATE_URL";
+pub const URL_ENV: &str = "HUCKIT_UPDATE_URL";
 /// Passed on to the relaunched app, so a test copy stays a test copy.
-const KEEP_ENV: [&str; 4] = ["NU_SHELL_DATA_DIR", URL_ENV, "DISABLE_AUTO_UPDATE", crate::BACKGROUND_ENV];
+const KEEP_ENV: [&str; 4] = ["HUCKIT_DATA_DIR", URL_ENV, "DISABLE_AUTO_UPDATE", crate::BACKGROUND_ENV];
 
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(8);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -121,7 +121,7 @@ impl Updater {
                 Msg::Checked(Ok(None)) => {
                     self.phase = Phase::Idle;
                     if self.manual {
-                        events.push(Event::Toast(format!("nu-shell {VERSION} is the latest version")));
+                        events.push(Event::Toast(format!("Huckit {VERSION} is the latest version")));
                     }
                 }
                 Msg::Checked(Err(message)) => {
@@ -210,7 +210,7 @@ fn check() -> Result<Option<Release>, String> {
 }
 
 fn check_from(base: &str, current: &Version) -> Result<Option<Release>, String> {
-    let tags = fetch(&format!("{base}/tags?per_page=100"))?.ok_or("GitHub has no tags for nu-shell")?;
+    let tags = fetch(&format!("{base}/tags?per_page=100"))?.ok_or("GitHub has no tags for Huckit")?;
     // A tag may have no published release yet (or only a draft); fall back
     // to the next one down.
     for tag in newer_tags(&tags, current)?.into_iter().take(3) {
@@ -230,7 +230,7 @@ fn fetch(url: &str) -> Result<Option<String>, String> {
     let out = Command::new("curl")
         .args(["-sSL", "--max-time", "20", "-w", "\n%{http_code}"])
         .args(["-H", "Accept: application/vnd.github+json"])
-        .args(["-H", &format!("User-Agent: nu-shell/{VERSION}")])
+        .args(["-H", &format!("User-Agent: huckit/{VERSION}")])
         .arg(url)
         .output()
         .map_err(|e| format!("couldn't run curl: {e}"))?;
@@ -351,12 +351,12 @@ pub fn bundle_path() -> Option<PathBuf> {
 /// The bundle, if it can be replaced in place. Otherwise why not, in words
 /// for the user.
 pub fn installable_bundle() -> Result<PathBuf, String> {
-    let bundle = bundle_path().ok_or("nu-shell isn't running from an app bundle")?;
+    let bundle = bundle_path().ok_or("Huckit isn't running from an app bundle")?;
     let path = bundle.to_string_lossy();
     // macOS runs an app it hasn't seen moved from its download in a random
     // read-only spot, and an app on a disk image is read-only too.
     if path.contains("/AppTranslocation/") || path.starts_with("/Volumes/") {
-        return Err("move nu-shell to your Applications folder first".into());
+        return Err("move Huckit to your Applications folder first".into());
     }
     let parent = bundle.parent().ok_or("the app has no folder")?;
     let c = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()).map_err(|_| "bad path")?;
@@ -381,8 +381,8 @@ fn run(cmd: &mut Command, what: &str) -> Result<String, String> {
 fn stage(release: &Release, bundle: &Path) -> Result<PathBuf, String> {
     // macOS can stop an app from changing app bundles (App Management).
     // Find out now, before quitting, rather than in the helper afterwards.
-    let probe = bundle.join("Contents/.nu-shell-update-probe");
-    std::fs::write(&probe, b"").map_err(|e| format!("this copy of nu-shell can't change its own app ({e})"))?;
+    let probe = bundle.join("Contents/.huckit-update-probe");
+    std::fs::write(&probe, b"").map_err(|e| format!("this copy of Huckit can't change its own app ({e})"))?;
     let _ = std::fs::remove_file(&probe);
     let digest = release
         .digest
@@ -390,9 +390,9 @@ fn stage(release: &Release, bundle: &Path) -> Result<PathBuf, String> {
         .and_then(|d| d.strip_prefix("sha256:"))
         .ok_or("GitHub gave no checksum for the download")?;
     // Each try gets its own folder: an earlier one may still be detaching.
-    let dir = std::env::temp_dir().join(format!("nu-shell-update-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("huckit-update-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make a download folder: {e}"))?;
-    let dmg = dir.join("nu-shell.dmg");
+    let dmg = dir.join("huckit.dmg");
     run(
         Command::new("curl").args(["-fsSL", "--max-time", "900", "-o"]).arg(&dmg).arg(&release.dmg_url),
         "the download failed",
@@ -410,12 +410,12 @@ fn stage(release: &Release, bundle: &Path) -> Result<PathBuf, String> {
             .arg(&dmg),
         "couldn't open the disk image",
     )?;
-    let staged = bundle.with_file_name(".nu-shell-update.app");
+    let staged = bundle.with_file_name(".huckit-update.app");
     let _ = std::fs::remove_dir_all(&staged);
-    let copied = run(Command::new("ditto").arg(mount.join("nu-shell.app")).arg(&staged), "couldn't copy the new app");
+    let copied = run(Command::new("ditto").arg(mount.join("Huckit.app")).arg(&staged), "couldn't copy the new app");
     // Detaching can take ten seconds or so, and nothing needs to wait for it.
     let _ = Command::new("/bin/sh")
-        .args(["-c", r#"hdiutil detach -quiet "$1" || hdiutil detach -quiet -force "$1"; rm -rf "$2""#, "nu-shell-cleanup"])
+        .args(["-c", r#"hdiutil detach -quiet "$1" || hdiutil detach -quiet -force "$1"; rm -rf "$2""#, "huckit-cleanup"])
         .arg(&mount)
         .arg(&dir)
         .stdin(Stdio::null())
@@ -490,7 +490,7 @@ fn spawn_swap(bundle: &Path, staged: &Path) -> Result<(), String> {
     Command::new("/bin/sh")
         .arg("-c")
         .arg(SWAP_SCRIPT)
-        .arg("nu-shell-update")
+        .arg("huckit-update")
         .arg(std::process::id().to_string())
         .arg(bundle)
         .arg(staged)
@@ -556,19 +556,19 @@ mod tests {
 
     #[test]
     fn release_needs_a_dmg_and_no_draft() {
-        let r = parse_release(&release("v0.1.0-alpha.3", false, "nu-shell-0.1.0-alpha.3-arm64.dmg")).unwrap();
+        let r = parse_release(&release("v0.1.0-alpha.3", false, "Huckit-0.1.0-alpha.3-arm64.dmg")).unwrap();
         assert_eq!(r.version, "0.1.0-alpha.3");
-        assert!(r.dmg_url.ends_with("nu-shell-0.1.0-alpha.3-arm64.dmg"));
+        assert!(r.dmg_url.ends_with("Huckit-0.1.0-alpha.3-arm64.dmg"));
         assert_eq!(r.digest.as_deref(), Some("sha256:abc"));
-        assert!(parse_release(&release("v0.1.0-alpha.4", true, "nu-shell-0.1.0-alpha.4-arm64.dmg")).is_none());
-        assert!(parse_release(&release("v0.1.0-alpha.5", false, "nu-shell-0.1.0-alpha.5.zip")).is_none());
+        assert!(parse_release(&release("v0.1.0-alpha.4", true, "Huckit-0.1.0-alpha.4-arm64.dmg")).is_none());
+        assert!(parse_release(&release("v0.1.0-alpha.5", false, "Huckit-0.1.0-alpha.5.zip")).is_none());
     }
 
-    /// `NU_SHELL_TEST_UPDATE_CHECK=1 cargo test live_check -- --nocapture`
+    /// `HUCKIT_TEST_UPDATE_CHECK=1 cargo test live_check -- --nocapture`
     /// asks the real GitHub what an alpha.1 build would be offered.
     #[test]
     fn live_check() {
-        if std::env::var_os("NU_SHELL_TEST_UPDATE_CHECK").is_none() {
+        if std::env::var_os("HUCKIT_TEST_UPDATE_CHECK").is_none() {
             return;
         }
         let offer = check_from(API, &v("0.1.0-alpha.1")).unwrap().expect("a release newer than alpha.1");

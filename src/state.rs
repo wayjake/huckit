@@ -24,6 +24,10 @@ pub struct Saved {
     /// Look for new releases on GitHub. None (an older state file) means yes.
     #[serde(default)]
     pub check_updates: Option<bool>,
+    /// Folders tabs were opened in or moved to, most recent first. The ⌘N
+    /// picker lists them.
+    #[serde(default)]
+    pub recent_folders: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -43,24 +47,92 @@ pub struct SavedTab {
     /// Whether the sidebar lists this tab's prompts under it.
     #[serde(default = "yes")]
     pub expanded: bool,
+    /// The tab was running the editor, which starts again on the next launch.
+    #[serde(default)]
+    pub editor: bool,
+    /// A name you gave the tab, shown instead of the one it would get.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn yes() -> bool {
     true
 }
 
-/// Where state, hook files and debug snapshots live. `NU_SHELL_DATA_DIR`
+const DATA_DIR_ENV: &str = "HUCKIT_DATA_DIR";
+
+/// Where state, hook files and debug snapshots live. `HUCKIT_DATA_DIR`
 /// moves it, so a test copy can run beside the one you're using.
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("NU_SHELL_DATA_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
+    default_data_dir("Huckit", "huckit")
+}
+
+/// The data folder under this platform's convention: `mac_name` in
+/// Application Support on macOS, `name` in `~/.local/state` elsewhere.
+fn default_data_dir(mac_name: &str, name: &str) -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
     if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/nu-shell")
+        home.join("Library/Application Support").join(mac_name)
     } else {
-        home.join(".local/state/nu-shell")
+        home.join(".local/state").join(name)
     }
+}
+
+/// Huckit was called nu-shell through 0.1.0-alpha.4. On the first launch after
+/// that, copy the old data folder over so the tabs come back. It's a copy,
+/// not a move: the old app may still be running, with its Claude sessions'
+/// hooks writing into that folder. A test copy (`HUCKIT_DATA_DIR`) never
+/// migrates.
+pub fn migrate_from_nu_shell() {
+    if std::env::var_os(DATA_DIR_ENV).is_some_and(|d| !d.is_empty()) {
+        return;
+    }
+    let (old, new) = (default_data_dir("nu-shell", "nu-shell"), data_dir());
+    if let Err(err) = copy_data_dir(&old, &new) {
+        eprintln!("huckit: couldn't copy {} to {}: {err}", old.display(), new.display());
+    }
+}
+
+/// Copies `old` to `new` unless `new` already exists or `old` doesn't.
+/// Returns whether it copied. The copy is built beside `new` and renamed into
+/// place, so a failure halfway leaves no half-filled `new` behind.
+fn copy_data_dir(old: &Path, new: &Path) -> std::io::Result<bool> {
+    if new.exists() || !old.is_dir() {
+        return Ok(false);
+    }
+    let Some(name) = new.file_name() else { return Ok(false) };
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".migrating-{}", std::process::id()));
+    let tmp = new.with_file_name(tmp_name);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let copied = copy_tree(old, &tmp).and_then(|()| std::fs::rename(&tmp, new));
+    if copied.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    copied.map(|()| true)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Debug requests left over for the old app, and its last update
+        // failure, mean nothing to the new one.
+        let skip = name.to_string_lossy().ends_with(".request") || name == "update-failed.txt";
+        let kind = entry.file_type()?;
+        if skip {
+            continue;
+        } else if kind.is_dir() {
+            copy_tree(&entry.path(), &to.join(&name))?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), to.join(&name))?;
+        }
+    }
+    Ok(())
 }
 
 fn state_file() -> PathBuf {
@@ -103,7 +175,7 @@ pub fn group_root(cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
 }
 
-/// `~/Work/nu-shell` instead of `/Users/me/Work/nu-shell`.
+/// `~/Work/huckit` instead of `/Users/me/Work/huckit`.
 pub fn tildify(path: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME")
         && let Ok(rest) = path.strip_prefix(&home)
@@ -130,7 +202,7 @@ mod tests {
 
     #[test]
     fn group_root_finds_repo() {
-        let base = std::env::temp_dir().join(format!("nu-shell-group-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("huckit-group-{}", uuid::Uuid::new_v4()));
         let nested = base.join("repo/app/routes");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(base.join("repo/.git")).unwrap();
@@ -138,6 +210,35 @@ mod tests {
         let plain = base.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(group_root(&plain), plain);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn copies_old_data_dir_once() {
+        let base = std::env::temp_dir().join(format!("huckit-migrate-{}", uuid::Uuid::new_v4()));
+        let (old, new) = (base.join("nu-shell"), base.join("Huckit"));
+        std::fs::create_dir_all(old.join("hooks")).unwrap();
+        std::fs::write(old.join("state.json"), "{\"tabs\":[]}").unwrap();
+        std::fs::write(old.join("hooks/tab.Stop.json"), "{}").unwrap();
+        std::fs::write(old.join("snapshot.request"), "").unwrap();
+        std::fs::write(old.join("update-failed.txt"), "boom").unwrap();
+
+        assert!(copy_data_dir(&old, &new).unwrap());
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "{\"tabs\":[]}");
+        assert!(new.join("hooks/tab.Stop.json").exists());
+        assert!(!new.join("snapshot.request").exists());
+        assert!(!new.join("update-failed.txt").exists());
+        assert!(old.join("state.json").exists(), "the old folder stays");
+        let leftovers: Vec<_> = std::fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftovers.len(), 2, "{leftovers:?}");
+
+        // Once the new folder exists, it's left alone.
+        std::fs::write(old.join("state.json"), "changed").unwrap();
+        assert!(!copy_data_dir(&old, &new).unwrap());
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "{\"tabs\":[]}");
+
+        // Nothing to copy from.
+        assert!(!copy_data_dir(&base.join("missing"), &base.join("other")).unwrap());
         let _ = std::fs::remove_dir_all(base);
     }
 }

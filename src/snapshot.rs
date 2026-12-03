@@ -1,7 +1,7 @@
 //! A way to see the app without screen-recording permission, for debugging
-//! and for agents working on nu-shell.
+//! and for agents working on Huckit.
 //!
-//! `touch "~/Library/Application Support/nu-shell/snapshot.request"` and, on
+//! `touch "~/Library/Application Support/Huckit/snapshot.request"` and, on
 //! its next poll, the app writes `snapshot.png` (the window) and
 //! `snapshot.txt` (every tab's screen as text) next to it.
 
@@ -26,7 +26,7 @@ pub fn write_text(text: &str) {
 pub fn request_screenshot(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Screenshot(ScreenshotCallback::new(|image| {
         if let Err(err) = write_png(&image) {
-            eprintln!("nu-shell: snapshot failed: {err}");
+            eprintln!("huckit: snapshot failed: {err}");
         }
     })));
     // The window may be covered or minimized, in which case eframe skips
@@ -110,7 +110,7 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
             "key" => {
                 let mut parts = rest.split_whitespace();
                 let Some(key) = parts.next().and_then(Key::from_name) else {
-                    eprintln!("nu-shell: inject: unknown key in {line:?}");
+                    eprintln!("huckit: inject: unknown key in {line:?}");
                     continue;
                 };
                 let modifiers = parse_modifiers(parts);

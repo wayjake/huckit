@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn log_reads_incrementally_and_waits_for_whole_lines() {
-        let path = std::env::temp_dir().join(format!("nu-shell-prompts-{}.jsonl", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("huckit-prompts-{}.jsonl", uuid::Uuid::new_v4()));
         let entry = |text: &str| {
             line(serde_json::json!({"type": "user", "sessionId": S, "origin": {"kind": "human"}, "message": {"content": text}}))
         };
@@ -358,11 +358,11 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// `NU_SHELL_TEST_TRANSCRIPT=<path> cargo test real_transcript -- --nocapture`
+    /// `HUCKIT_TEST_TRANSCRIPT=<path> cargo test real_transcript -- --nocapture`
     /// prints what the panel would show for a real session.
     #[test]
     fn real_transcript() {
-        let Ok(path) = std::env::var("NU_SHELL_TEST_TRANSCRIPT") else { return };
+        let Ok(path) = std::env::var("HUCKIT_TEST_TRANSCRIPT") else { return };
         let path = PathBuf::from(path);
         let session = path.file_stem().unwrap().to_string_lossy().into_owned();
         let mut log = PromptLog::new(path, session);
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn latest_reply_wins() {
-        let path = std::env::temp_dir().join(format!("nu-shell-reply-{}.jsonl", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("huckit-reply-{}.jsonl", uuid::Uuid::new_v4()));
         let reply = |model: &str, effort: &str| {
             line(serde_json::json!({"type": "assistant", "effort": effort, "message": {"model": model}})) + "\n"
         };

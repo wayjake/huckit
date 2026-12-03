@@ -145,7 +145,7 @@ pub fn user_shell() -> String {
 }
 
 /// Run `command` through the user's login shell, so PATH and the rest of
-/// their environment match a normal terminal even when nu-shell was launched
+/// their environment match a normal terminal even when Huckit was launched
 /// from the Dock.
 pub fn login_shell(command: Option<String>) -> (String, Vec<String>) {
     let shell = user_shell();
@@ -164,7 +164,7 @@ impl Session {
         env.insert("SHELL".into(), user_shell());
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
-        env.insert("TERM_PROGRAM".into(), "nu-shell".into());
+        env.insert("TERM_PROGRAM".into(), "Huckit".into());
         env.insert("TERM_PROGRAM_VERSION".into(), env!("CARGO_PKG_VERSION").into());
         if std::env::var_os("LANG").is_none() {
             env.insert("LANG".into(), "en_US.UTF-8".into());
@@ -357,7 +357,7 @@ mod tests {
         let s = spawn("read -r line; printf 'echo:%s:%s' \"$line\" \"$TERM_PROGRAM\"; sleep 2");
         s.write(b"typed\r".as_slice());
         let text = wait_for(&s, "echo:");
-        assert!(text.contains("echo:typed:nu-shell"), "{text}");
+        assert!(text.contains("echo:typed:Huckit"), "{text}");
     }
 
     #[test]

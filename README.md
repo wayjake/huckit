@@ -1,23 +1,21 @@
 <p align="center">
-  <img src="assets/icon.png" width="112" alt="nu-shell icon">
+  <img src="assets/logo.png" width="520" alt="Huckit">
 </p>
-
-<h1 align="center">nu-shell</h1>
 
 <p align="center">
   A macOS terminal for running many Claude Code sessions at once.
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="nu-shell: folders in the sidebar, each with its shell tabs, and a shell in the main pane" width="860">
+  <img src="assets/screenshot.png" alt="Huckit: folders in the sidebar, each with its shell tabs, and a shell in the main pane" width="860">
 </p>
 
 Tabs are grouped by the project folder they're in, and Claude sessions can be
 forked into a new tab with one key.
 
-> **Alpha.** nu-shell is early software. Expect rough edges, and settings may
+> **Alpha.** Huckit is early software. Expect rough edges, and settings may
 > change between builds. Bug reports and ideas are welcome in
-> [Issues](https://github.com/wayjake/nu-shell/issues).
+> [Issues](https://github.com/wayjake/huckit/issues).
 
 ## Install
 
@@ -25,17 +23,21 @@ Requirements: an Apple silicon Mac on macOS 12 or later. Claude sessions also
 need [Claude Code](https://code.claude.com/docs/en/overview) installed, with
 `claude` on your PATH.
 
-1. Download `nu-shell-<version>-arm64.dmg` from
-   [Releases](https://github.com/wayjake/nu-shell/releases/latest).
-2. Open the disk image and drag **nu-shell** onto **Applications**.
-3. Open nu-shell. It's signed and notarized by Apple, so it opens without a
+1. Download `Huckit-<version>-arm64.dmg` from
+   [Releases](https://github.com/wayjake/huckit/releases/latest).
+2. Open the disk image and drag **Huckit** onto **Applications**.
+3. Open Huckit. It's signed and notarized by Apple, so it opens without a
    warning.
 
 After that, new releases arrive through the app. It checks GitHub and offers
 an update in the sidebar footer.
 
+Huckit was called nu-shell up to 0.1.0-alpha.4, and those builds can't update
+themselves to Huckit. Quit nu-shell first, then install Huckit as above and
+delete `nu-shell.app`. On first launch Huckit copies nu-shell's saved tabs over.
+
 To build from source instead, `scripts/install-app.sh` builds and installs
-`/Applications/nu-shell.app`. Quit nu-shell before reinstalling. Set
+`/Applications/Huckit.app`. Quit Huckit before reinstalling. Set
 `APP_DIR=~/Applications` to install somewhere else. To make the disk image,
 run `scripts/make-dmg.sh`; it writes `target/release-dist/`.
 
@@ -52,8 +54,10 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | Key | Does |
 |---|---|
 | ⌘T | New shell in the current tab's folder |
+| ⌘N | New shell in a folder you pick: recent folders first, then `~`. Type to search, or type a path (Tab looks inside). ⌘Enter starts Claude there instead |
 | ⌘E | New Claude session in the current tab's folder |
-| ⌘D | Fork the current Claude session into a new tab |
+| ⌘O | Edit files in the current tab's folder (see [Editor](#editor)) |
+| ⌘D | Fork the current Claude session into a new tab, after asking what to call it |
 | ⌘P | Show or hide the panel of what you asked this Claude session |
 | ⌘W | Close tab |
 | ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
@@ -72,6 +76,56 @@ open, since a marked-up link can point anywhere.
 
 Option is sent as Meta. Shift+Enter sends ESC CR, the same bytes as Option+Enter, which Claude Code reads as a newline rather than submit.
 
+## Editor
+
+⌘O opens a text editor in a new tab, for the folder you're in. You can also
+run it in any terminal as
+`/Applications/Huckit.app/Contents/MacOS/huckit edit [path]` (an alias makes
+that shorter). It opens on a listing of the
+folder: click a file or folder to open it, or use the arrow keys and Return.
+Type the start of a name to jump to it, and press `.` to show hidden files.
+The path at the top is clickable, one folder at a time.
+
+An open file has the folder's file tree on the right. Click a folder to fold
+it, click a file to switch to it, and drag the divider to resize the tree.
+**files ›** in the corner (or ⌃B) hides it. Click to place the cursor, drag to
+select, and double- or triple-click to select a word or a line. The wheel
+scrolls. Highlighting covers keywords, strings, comments, numbers and types
+for the common languages (Rust, TypeScript and JavaScript, Python, Go, C,
+shell, TOML, YAML, JSON, HTML, CSS, Markdown and a few more). There's nothing
+beyond that: no completion and no language server.
+
+| Key | Does |
+|---|---|
+| ⌘S / ⌃S | Save |
+| ⌘Z / ⌃Z, ⌘⇧Z / ⌃Y | Undo, redo |
+| ⌘C ⌘X ⌘V (or ⌃) | Copy, cut, paste |
+| ⌘A | Select all |
+| ⌘F / ⌃F | Find. Return for the next match, ⇧Return for the previous one, Esc to close |
+| ⌘B / ⌃B | Show or hide the file tree |
+| ⌃O | Back to the folder listing (Esc there returns to the file) |
+| ⌃W | Close the file |
+| ⌃R | Reload the file from disk |
+| ⌘W / ⌃Q | Quit the editor, which closes its tab. Unsaved edits get a Save / Don't save prompt |
+| ⌥← ⌥→, ⌘← ⌘→, ⌘↑ ⌘↓ | By word, to line start or end, to the top or bottom (add ⇧ to select) |
+| ⌥⌫, ⌘⌫ | Delete a word, delete to the start of the line |
+| Tab / ⇧Tab | Indent, or indent and outdent the selected lines |
+
+Terminals don't pass ⌘ keys to the programs in them, so Huckit sends ⌘ keys
+it doesn't use itself to the editor as CSI-u keys with the Super modifier
+(the kitty keyboard protocol's encoding), but only while the editor is in the
+foreground. In other terminals, use the ⌃ keys.
+
+When the open file changes on disk (Claude edited it, say) and you have no
+unsaved edits, it reloads. If you do, the status line says so: ⌃R takes the
+version on disk, ⌃S keeps yours. Closing the tab or quitting Huckit with
+unsaved edits keeps them, and the editor reopens that file with them the next
+time it starts in that folder. They stay unsaved until you save. Editor tabs
+come back after a restart, like Claude tabs. Binary files, files over 32 MB and
+files that aren't UTF-8 are shown read-only or not at all, so saving can never
+change bytes you didn't edit. Line endings (LF or CRLF) and a missing final
+newline are kept as they were.
+
 ## How it works
 
 **Folders.** Every 400 ms the app asks macOS for each tab's shell cwd. A tab
@@ -79,19 +133,21 @@ belongs to the git repo containing that directory, or to the directory itself
 outside a repo. `cd` into another project and the tab moves to that folder.
 New tabs open in the focused tab's live cwd.
 
-**Claude sessions.** nu-shell picks the session ID for every Claude it starts:
+**Claude sessions.** Huckit picks the session ID for every Claude it starts:
 `claude --session-id <id>`. Forking runs
 `claude --resume <parent> --fork-session --session-id <child>` in a new tab
 in the same folder. The child gets the parent's whole conversation and its own
-ID, and the parent's transcript is untouched. For a `claude` you typed by hand,
+ID, and the parent's transcript is untouched. A name given when forking goes to
+Claude as `--name`, and is the tab's label in the sidebar. Right-click a tab
+and choose Rename… to change it. For a `claude` you typed by hand,
 fork falls back to `--continue --fork-session`, which forks the most recent
 conversation in that folder.
 
 **Status.** Claude is launched with a `--settings` layer that adds hooks
 (SessionStart, UserPromptSubmit, PostToolUse, Stop, Notification, SessionEnd).
 Each hook writes its payload to
-`~/Library/Application Support/nu-shell/hooks/<tab>.<event>.json`, with the
-tab found through `NU_SHELL_TAB_ID`. The sidebar shows the result:
+`~/Library/Application Support/Huckit/hooks/<tab>.<event>.json`, with the
+tab found through `HUCKIT_TAB_ID`. The sidebar shows the result:
 
 | Icon | Means |
 |---|---|
@@ -110,7 +166,8 @@ The arrow beside the tab collapses the list to a count. ⌘P opens a wider
 panel with the full text and times. The prompts include messages you sent
 while Claude was mid-turn. They're read from the session transcript: entries
 whose `origin.kind` is `"human"`, so tool results and background-task notices
-are left out. In a fork, the prompts inherited from the parent are dimmed.
+are left out. A fork lists only the prompts asked in it. The ⌘P panel still
+shows the parent's, dimmed, with a "forked here" marker.
 After `/clear` the list starts over, because Claude starts a new session.
 
 **Model and effort.** Under the open Claude tab, two badges show the model and
@@ -123,14 +180,14 @@ saved with your tabs.
 
 Click a prompt, in the sidebar or the panel, to scroll back to where you
 asked it; the row flashes. Right-click copies it. Claude's fullscreen
-renderer keeps the conversation to itself, so nu-shell pages through it with
+renderer keeps the conversation to itself, so Huckit pages through it with
 PageUp/PageDown until the `❯ prompt` row is on screen. With the classic
 renderer the conversation is in the scrollback, which is searched directly.
 A prompt can't be found if `/compact` has folded it away, or if Claude
 shows it differently from how it's stored (a large paste, for example).
 
 **Restore.** Open tabs are saved to
-`~/Library/Application Support/nu-shell/state.json`. Tabs that were running
+`~/Library/Application Support/Huckit/state.json`. Tabs that were running
 Claude come back with `claude --resume <id>`.
 
 **Updates.** A few seconds after launch, and every six hours after that, the
@@ -161,8 +218,11 @@ about 200 MB for each `claude` process it runs.
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs and folder grouping |
+| `src/picker.rs` | The ⌘N folder list: recent folders, `~`, search and paths |
+| `src/dialog.rs` | The ⌘N folder picker and the fork/rename name dialog |
 | `src/app.rs` | Sidebar, shortcuts, the terminal widget |
 | `src/snapshot.rs` | Debug screenshots (see CLAUDE.md) |
+| `src/editor/` | `huckit edit`: the text editor (ratatui). `buffer.rs` (text, cursor, undo) and `highlight.rs` have no UI and are unit-tested |
 
 `cargo test` runs the unit tests and headless PTY tests.
 
