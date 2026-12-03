@@ -1,0 +1,90 @@
+@import "tailwindcss";
+@import "@fontsource-variable/archivo/wght.css";
+@import "@fontsource-variable/archivo/wght-italic.css";
+@import "@fontsource-variable/jetbrains-mono/wght.css";
+
+@theme {
+  --font-sans: "Archivo Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* The logo's lime, and the app icon's near-black tile */
+  --color-lime: #cef932;
+  --color-lime-deep: #b4dc1c;
+  --color-ink: #0d0d0b;
+  --color-ink-2: #151613;
+  --color-ink-3: #1d1e1a;
+  --color-line: #2a2b26;
+  --color-paper: #f4f4ee;
+  --color-mute: #a3a49a;
+  --color-dim: #6b6c62;
+
+  /* Terminal colours in the app mock-up */
+  --color-term-pink: #f472b6;
+  --color-term-blue: #60a5fa;
+  --color-term-amber: #fbbf24;
+  --color-term-green: #86efac;
+}
+
+@layer base {
+  html {
+    background: var(--color-ink);
+    color: var(--color-paper);
+    color-scheme: dark;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection {
+    background: var(--color-lime);
+    color: var(--color-ink);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-lime);
+    outline-offset: 3px;
+  }
+}
+
+/* The logo's sparkle twinkles now and then. */
+.logo-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: twinkle 6s ease-in-out infinite;
+}
+@keyframes twinkle {
+  0%, 84%, 100% { transform: scale(1) rotate(0deg); }
+  90% { transform: scale(1.35) rotate(45deg); }
+  95% { transform: scale(0.9) rotate(90deg); }
+}
+
+/* A faint grid behind the hero, fading out at the edges. */
+.hero-grid {
+  background-image:
+    linear-gradient(to right, rgb(255 255 255 / 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(255 255 255 / 0.04) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, black 30%, transparent 75%);
+}
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.9em;
+  height: 1.9em;
+  padding: 0 0.45em;
+  border-radius: 0.45em;
+  border: 1px solid var(--color-line);
+  border-bottom-width: 3px;
+  background: var(--color-ink-3);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  color: var(--color-paper);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
