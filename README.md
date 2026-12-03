@@ -1,20 +1,48 @@
 <p align="center">
-  <img src="assets/logo.png" width="520" alt="Huckit">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/public/brand/huckit-lockup-on-dark.svg">
+    <img src="site/public/brand/huckit-lockup-on-light.svg" width="440" alt="Huckit">
+  </picture>
+</p>
+
+<h3 align="center">Every Claude session, sorted by project.</h3>
+
+<p align="center">
+  A macOS terminal for running many Claude Code sessions at once.<br>
+  <a href="https://github.com/wayjake/huckit/releases">Download for Mac</a> · Apple silicon, macOS 12 or later
 </p>
 
 <p align="center">
-  A macOS terminal for running many Claude Code sessions at once.
+  <img src="site/public/screenshots/Huckit-Multiple-Claude-Session-Management.png" alt="Huckit with three project folders in the sidebar. Each Claude tab lists the prompts asked in it, with model and effort badges, and the open session shows Claude editing code." width="860">
 </p>
 
-<p align="center">
-  <img src="assets/screenshot.png" alt="Huckit: folders in the sidebar, each with its shell tabs, and a shell in the main pane" width="860">
-</p>
+Running one Claude is easy. Running six across four repos means remembering
+which tab is which, which one is waiting on you, and what you asked it an hour
+ago. Huckit keeps track of that for you, so you can keep more sessions going
+without losing the thread.
 
-Tabs are grouped by the project folder they're in, and Claude sessions can be
-forked into a new tab with one key.
+## What you get
 
-> **Alpha.** Huckit is early software. Expect rough edges, and settings may
-> change between builds. Bug reports and ideas are welcome in
+- You see which Claude needs you. Each session in the sidebar shows whether
+  it's working, waiting on you, or finished while you were in another tab, so
+  you answer the one that's stuck instead of checking every tab.
+- Your tabs sort themselves by project. A tab belongs to the git repo it's in
+  and moves with you when you `cd` somewhere else. ⌘1 to ⌘9 jump between
+  projects.
+- You can try another idea without losing this one. ⌘D forks a Claude session
+  into a new tab with the whole conversation, and the original carries on
+  untouched.
+- You remember what you asked. Each Claude tab lists your prompts under it.
+  Click one to scroll back to where you asked it, or press ⌘P for the full text.
+- You pick up where you left off. Quit, restart or update, and your tabs come
+  back with their Claude sessions resumed.
+- You can check Claude's work right there. ⌘O opens an editor in a new tab for
+  the same folder, and it reloads when Claude changes the open file.
+- It stays light. It's native Rust on Metal: about 75 MB for the app, against
+  about 200 MB for each `claude` it runs.
+
+> Huckit is alpha software. Expect rough edges, and settings may change between
+> builds. Bug reports and ideas are welcome in
 > [Issues](https://github.com/wayjake/huckit/issues).
 
 ## Install
@@ -24,7 +52,7 @@ need [Claude Code](https://code.claude.com/docs/en/overview) installed, with
 `claude` on your PATH.
 
 1. Download `Huckit-<version>-arm64.dmg` from
-   [Releases](https://github.com/wayjake/huckit/releases/latest).
+   [Releases](https://github.com/wayjake/huckit/releases).
 2. Open the disk image and drag **Huckit** onto **Applications**.
 3. Open Huckit. It's signed and notarized by Apple, so it opens without a
    warning.
@@ -77,6 +105,10 @@ open, since a marked-up link can point anywhere.
 Option is sent as Meta. Shift+Enter sends ESC CR, the same bytes as Option+Enter, which Claude Code reads as a newline rather than submit.
 
 ## Editor
+
+<p align="center">
+  <img src="site/public/screenshots/Huckit-Text-Editor.png" alt="The Huckit editor open on src/claude.rs, with Rust highlighting and the project's file tree on the right." width="860">
+</p>
 
 ⌘O opens a text editor in a new tab, for the folder you're in. You can also
 run it in any terminal as
