@@ -3,10 +3,9 @@ import { ForkDemo } from "~/components/ForkDemo";
 import { Logo } from "~/components/Logo";
 import { Screenshot } from "~/components/Screenshot";
 import { Spinner } from "~/components/Spinner";
-import { VERSION } from "~/release";
+import { DMG_URL, RELEASE_URL, REPO, VERSION } from "~/release";
 
-const REPO = "https://github.com/wayjake/huckit";
-// Every release so far is a pre-release, which /releases/latest skips.
+// All releases, for the links that aren't the download itself.
 const RELEASES = `${REPO}/releases`;
 
 const TITLE = "Huckit: a terminal for running many Claude Code sessions";
@@ -86,7 +85,7 @@ function Hero() {
       <div className="pointer-events-none absolute -top-40 left-1/2 h-[480px] w-[900px] -translate-x-1/2 rounded-full bg-lime/[0.07] blur-3xl" />
       <div className="relative mx-auto max-w-6xl px-5 pt-20 pb-16 text-center sm:pt-28">
         <a
-          href={RELEASES}
+          href={RELEASE_URL}
           className="mb-8 inline-flex items-center gap-2 rounded-full border border-line bg-ink-2 px-3 py-1 text-xs text-mute transition hover:border-lime/40 hover:text-paper"
         >
           <span className="rounded-full bg-lime px-1.5 font-bold text-ink">alpha</span>
@@ -103,7 +102,7 @@ function Hero() {
         </p>
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
           <a
-            href={RELEASES}
+            href={DMG_URL}
             className="inline-flex items-center gap-2.5 rounded-full bg-lime px-6 py-3 text-base font-bold text-ink shadow-[0_10px_40px_-10px_rgb(206_249_50/0.6)] transition hover:bg-lime-deep"
           >
             <DownloadGlyph />
@@ -445,7 +444,7 @@ function Install() {
             <Sparkle className="absolute top-[34px] right-[34px] size-[24px] text-lime" />
           </div>
           <a
-            href={RELEASES}
+            href={DMG_URL}
             className="inline-flex items-center gap-2.5 rounded-full bg-lime px-6 py-3 font-bold text-ink transition hover:bg-lime-deep"
           >
             <DownloadGlyph />

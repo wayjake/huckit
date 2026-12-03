@@ -15,6 +15,10 @@ Import the `huckit` repo and set **Root Directory** to `site`. `vercel.json` set
 
 The social card (`og:image`) needs an absolute URL. The build uses Vercel's production domain automatically; set `SITE_URL` (for example `https://huckit.dev`) in the project's environment variables once there's a custom domain.
 
+## Releases
+
+The Download buttons fetch the disk image for the version in `app/release.ts` directly. Bump it there after publishing a new release on GitHub.
+
 ## The logo
 
 `app/brand/geometry.ts` is the one source for the logo: the H from `scripts/make-icon.py` (the app icon), the "huckit" letters traced from `assets/logo.png`, and the sparkle. Everything else is drawn from it:
