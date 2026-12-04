@@ -32,6 +32,7 @@ use crate::snapshot;
 use crate::state::{self, Keymap, Saved, SavedTab};
 use crate::theme;
 use crate::update::{self, Phase, Updater};
+use crate::worktree::{self, Worktree};
 
 const SIDEBAR_WIDTH: f32 = 236.0;
 /// How far the sidebar can be dragged, margins included.
@@ -47,6 +48,8 @@ const ZOOM_MAX: f32 = 2.0;
 const POLL_EVERY: Duration = Duration::from_millis(400);
 /// Recent folders kept for the ⌘N picker.
 const RECENT_MAX: usize = 30;
+/// How often each folder's list of git worktrees is read again.
+const WORKTREES_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
@@ -62,8 +65,18 @@ struct Tab {
     uuid: String,
     session: Session,
     kind: TabKind,
+    /// The shell's working folder.
     cwd: PathBuf,
+    /// Claude's, as its hooks last reported it. After `claude --worktree`
+    /// Claude works in a worktree while the shell stays in the repo.
+    claude_cwd: Option<PathBuf>,
+    /// The sidebar folder: the git repo the tab is in (a worktree's main
+    /// repo, for a worktree), or else its folder.
     group: PathBuf,
+    /// The linked worktree the tab is in, listed under `group`.
+    worktree: Option<PathBuf>,
+    /// The folder `group` and `worktree` were worked out for.
+    placed_for: PathBuf,
     /// The Claude session this tab is (or was last) running.
     claude_session: Option<String>,
     transcript: Option<PathBuf>,
@@ -104,6 +117,15 @@ impl Tab {
         self.claude_running || (self.kind == TabKind::Claude && self.status != Some(AgentStatus::Ended))
     }
 
+    /// Where the tab is working: Claude's folder while Claude runs, the
+    /// shell's otherwise.
+    fn here(&self) -> &Path {
+        match &self.claude_cwd {
+            Some(dir) if self.claude_live() => dir,
+            _ => &self.cwd,
+        }
+    }
+
     fn label(&self) -> String {
         if let Some(name) = &self.name {
             return name.clone();
@@ -124,7 +146,7 @@ impl Tab {
             };
         }
         // Shells: what's running, plus where in the folder when not at its root.
-        match self.cwd.strip_prefix(&self.group) {
+        match self.cwd.strip_prefix(self.worktree.as_ref().unwrap_or(&self.group)) {
             Ok(rel) if !rel.as_os_str().is_empty() => format!("{} · {}", self.foreground, rel.display()),
             _ => self.foreground.clone(),
         }
@@ -154,6 +176,10 @@ enum Dialog {
     Help(Help),
     /// The editor's keys and update checks (⌘,).
     Prefs,
+    /// What to call a new worktree for Claude in the repo at `repo` (⌘⇧E).
+    Worktree { repo: PathBuf, text: String },
+    /// Whether to remove a worktree of `repo`, closing `tabs` (the ones in it).
+    RemoveWorktree { repo: PathBuf, wt: Worktree, changes: bool, tabs: Vec<u64>, branch: bool },
 }
 
 pub struct App {
@@ -210,6 +236,9 @@ pub struct App {
     dialog: Option<Dialog>,
     /// Folders tabs were opened in or moved to, most recent first.
     recent_folders: Vec<PathBuf>,
+    /// Each folder's linked git worktrees, listed under it in the sidebar.
+    worktrees: HashMap<PathBuf, Vec<Worktree>>,
+    last_worktree_scan: Instant,
     /// The editor's keys. None until chosen in the intro.
     keymap: Option<Keymap>,
     /// The keymap picked on the intro's keymap card, saved when it closes.
@@ -306,6 +335,8 @@ impl App {
             restarting: false,
             dialog: None,
             recent_folders: Vec::new(),
+            worktrees: HashMap::new(),
+            last_worktree_scan: Instant::now() - WORKTREES_EVERY,
             keymap: None,
             intro_pick: Keymap::Standard,
         };
@@ -443,15 +474,18 @@ impl App {
 
         let id = self.next_id;
         self.next_id += 1;
-        let group = state::group_root(&cwd);
+        let (group, worktree) = place(&cwd);
         let cwd_for_recent = cwd.clone();
         self.tabs.push(Tab {
             id,
             uuid,
             session,
             kind,
+            placed_for: cwd.clone(),
             cwd,
+            claude_cwd: None,
             group: group.clone(),
+            worktree,
             claude_session,
             transcript: None,
             forked_at: forked_from.is_some().then(prompts::iso_now),
@@ -554,7 +588,10 @@ impl App {
     /// The live directory of the focused tab, asked fresh from the OS.
     fn current_cwd(&self) -> PathBuf {
         self.active_tab()
-            .map(|t| procinfo::cwd_of(t.session.pid).unwrap_or_else(|| t.cwd.clone()))
+            .map(|t| match &t.claude_cwd {
+                Some(dir) if t.claude_live() => dir.clone(),
+                _ => procinfo::cwd_of(t.session.pid).unwrap_or_else(|| t.cwd.clone()),
+            })
             .unwrap_or_else(|| self.fallback_cwd.clone())
     }
 
@@ -580,6 +617,59 @@ impl App {
         self.spawn(cwd, Launch::Claude(ClaudeLaunch::Pick));
     }
 
+    /// ⌘⇧E: ask what to call a new worktree, then start Claude in it. The
+    /// worktree comes off the main repo even from a tab in another worktree.
+    fn ask_worktree(&mut self, repo: Option<PathBuf>) {
+        let repo = repo.or_else(|| self.active_tab().map(|t| t.group.clone())).unwrap_or_else(|| self.current_cwd());
+        if !repo.join(".git").is_dir() {
+            self.toast(format!("{} isn't a git repo, so it can't have worktrees", state::folder_name(&repo)));
+            return;
+        }
+        self.open_dialog(Dialog::Worktree { repo, text: String::new() });
+    }
+
+    /// Ask before removing a worktree, saying what would be lost.
+    fn ask_remove_worktree(&mut self, repo: PathBuf, wt: Worktree) {
+        let tabs: Vec<u64> = self.tabs.iter().filter(|t| t.worktree.as_ref() == Some(&wt.path)).map(|t| t.id).collect();
+        let changes = worktree::has_changes(&wt.path);
+        self.open_dialog(Dialog::RemoveWorktree { repo, wt, changes, tabs, branch: true });
+    }
+
+    fn remove_worktree(&mut self, repo: &Path, wt: &Worktree, force: bool, branch: bool, tabs: &[u64]) {
+        let closing_claude = tabs.iter().any(|id| self.tab(*id).is_some_and(Tab::claude_live));
+        match worktree::remove(repo, wt, force, branch, closing_claude) {
+            Ok(done) => {
+                for id in tabs {
+                    self.close(*id);
+                }
+                self.toast(done);
+            }
+            Err(why) => self.toast(format!("Couldn't remove “{}”: {why}", wt.name())),
+        }
+        self.scan_worktrees();
+    }
+
+    /// Reads every folder's worktrees again.
+    fn scan_worktrees(&mut self) {
+        self.worktrees = self.folder_order.iter().map(|f| (f.clone(), worktree::list(f))).filter(|(_, w)| !w.is_empty()).collect();
+        self.last_worktree_scan = Instant::now();
+    }
+
+    /// The worktrees listed under `folder`: git's, plus any a tab is in that
+    /// git no longer lists, by name.
+    fn folder_worktrees(&self, folder: &Path) -> Vec<Worktree> {
+        let mut all = self.worktrees.get(folder).cloned().unwrap_or_default();
+        for tab in self.tabs.iter().filter(|t| t.group == folder) {
+            if let Some(path) = &tab.worktree
+                && !all.iter().any(|w| &w.path == path)
+            {
+                all.push(Worktree { path: path.clone(), branch: None, lock: None });
+            }
+        }
+        all.sort_by_key(|w| w.name().to_lowercase());
+        all
+    }
+
     /// ⌘D: ask what to call a fork of the active session, then fork it.
     fn ask_fork(&mut self) {
         let Some(tab) = self.active_tab() else { return };
@@ -601,7 +691,7 @@ impl App {
         // A hand-typed `claude` never reported its ID; `--continue` forks the
         // most recent conversation in the folder instead.
         let parent = tab.claude_session.clone();
-        let cwd = tab.cwd.clone();
+        let cwd = tab.here().to_path_buf();
         let parent_label = tab.label();
         let launch = Launch::Claude(ClaudeLaunch::Fork { parent, name: name.clone() });
         if let Some(child) = self.spawn(cwd, launch) {
@@ -707,6 +797,60 @@ impl App {
                     return;
                 }
             },
+            Dialog::Worktree { repo, text } => {
+                let title = format!("New worktree in {}", state::folder_name(repo));
+                let cleaned = worktree::clean_name(text);
+                let note = if cleaned.is_empty() {
+                    "Claude starts in a new git worktree, a separate checkout of this repo on its own branch. Name it, \
+                     or leave it empty and Claude will."
+                        .to_string()
+                } else {
+                    format!("Claude starts in .claude/worktrees/{cleaned}, on a new branch worktree-{cleaned}.")
+                };
+                match dialog::name(ctx, &title, &note, "Name this worktree", "Start Claude", text) {
+                    Outcome::Open => {}
+                    Outcome::Cancel => return,
+                    Outcome::Done(()) => {
+                        let name = Some(worktree::clean_name(text)).filter(|n| !n.is_empty());
+                        let repo = repo.clone();
+                        self.spawn(repo, Launch::Claude(ClaudeLaunch::Worktree { name }));
+                        return;
+                    }
+                }
+            }
+            Dialog::RemoveWorktree { repo, wt, changes, tabs, branch } => {
+                let mut lines = vec![format!("Deletes {}.", state::tildify(&wt.path))];
+                if *changes {
+                    lines.push("It has changes that aren't committed. They'll be lost.".into());
+                }
+                match tabs.len() {
+                    0 => {}
+                    1 => lines.push("Closes the tab open in it.".into()),
+                    n => lines.push(format!("Closes the {n} tabs open in it.")),
+                }
+                let claude_here = tabs.iter().any(|id| self.tab(*id).is_some_and(Tab::claude_live));
+                match wt.lock() {
+                    worktree::Lock::Claude { pid: Some(_) } if !claude_here => {
+                        lines.push("Claude is still working in it outside Huckit, so it can't be removed yet.".into())
+                    }
+                    worktree::Lock::Other(_) => {
+                        lines.push("It's locked (git worktree lock), so git will refuse until it's unlocked.".into())
+                    }
+                    _ => {}
+                }
+                let branch_label = wt.branch.as_ref().map(|b| format!("Also delete branch {b}, if its commits are merged"));
+                let action = if *changes { "Remove anyway" } else { "Remove" };
+                let title = format!("Remove worktree “{}”?", wt.name());
+                match dialog::confirm(ctx, &title, &lines, branch_label.as_deref(), branch, action, *changes) {
+                    Outcome::Open => {}
+                    Outcome::Cancel => return,
+                    Outcome::Done(()) => {
+                        let (repo, wt, force, delete, tabs) = (repo.clone(), wt.clone(), *changes, *branch, tabs.clone());
+                        self.remove_worktree(&repo, &wt, force, delete, &tabs);
+                        return;
+                    }
+                }
+            }
             Dialog::Name { tab, text, fork } => {
                 let Some(label) = self.tab(*tab).map(Tab::label) else { return };
                 let (title, note, placeholder, action) = if *fork {
@@ -804,7 +948,10 @@ impl App {
     fn cycle_tab_in_folder(&mut self, delta: isize) {
         let Some(active) = self.active_tab() else { return };
         let group = active.group.clone();
-        let ids: Vec<u64> = self.tabs.iter().filter(|t| t.group == group).map(|t| t.id).collect();
+        // In sidebar order: the repo's own tabs, then each worktree's by name.
+        let mut tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.group == group).collect();
+        tabs.sort_by_key(|t| t.worktree.as_deref().map(|w| state::folder_name(w).to_lowercase()));
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
         let idx = ids.iter().position(|id| Some(*id) == self.active).unwrap_or(0) as isize;
         let next = ids[(idx + delta).rem_euclid(ids.len() as isize) as usize];
         self.activate(next);
@@ -832,16 +979,8 @@ impl App {
                 exited.push(tab.id);
                 continue;
             }
-            if let Some(cwd) = procinfo::cwd_of(tab.session.pid)
-                && cwd != tab.cwd
-            {
-                let group = state::group_root(&cwd);
-                if group != tab.group {
-                    moved_to.push(group.clone());
-                }
-                tab.group = group;
+            if let Some(cwd) = procinfo::cwd_of(tab.session.pid) {
                 tab.cwd = cwd;
-                regrouped = true;
             }
 
             let fg = procinfo::foreground_pgid(tab.session.master_fd).and_then(procinfo::exe_path);
@@ -876,11 +1015,27 @@ impl App {
                     tab.transcript = hook.transcript;
                 }
                 tab.status_message = hook.message;
+                if hook.cwd.is_some() {
+                    tab.claude_cwd = hook.cwd;
+                }
                 let looking = active == Some(tab.id) && window_focused;
                 if matches!(hook.status, AgentStatus::Done | AgentStatus::NeedsInput) && !looking {
                     tab.unseen = true;
                 }
                 tab.status = Some(hook.status);
+            }
+
+            // A tab moves with its shell's cd, and with Claude into a worktree.
+            if tab.here() != tab.placed_for {
+                let here = tab.here().to_path_buf();
+                let (group, worktree) = place(&here);
+                if group != tab.group {
+                    moved_to.push(group.clone());
+                }
+                tab.group = group;
+                tab.worktree = worktree;
+                tab.placed_for = here;
+                regrouped = true;
             }
 
             if tab.session.shared.bell.swap(false, Ordering::Relaxed)
@@ -912,6 +1067,9 @@ impl App {
                 self.toast(format!("That session is also open in “{}”", truncate(&label, 40)));
             }
         }
+        if regrouped || self.last_worktree_scan.elapsed() >= WORKTREES_EVERY {
+            self.scan_worktrees();
+        }
         if regrouped {
             self.cleanup_folders();
             if let Some(tab) = self.active_tab() {
@@ -930,7 +1088,7 @@ impl App {
                 let active = if self.active == Some(id) { " (active)" } else { "" };
                 let log = self.prompt_logs.get(&id);
                 out.push_str(&format!(
-                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={}\n",
+                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={} worktree={:?}\n",
                     state::folder_name(&folder),
                     tab.label(),
                     tab.name,
@@ -943,7 +1101,8 @@ impl App {
                     tab.forked_from,
                     log.and_then(|l| l.model.as_deref()),
                     log.and_then(|l| l.effort.as_deref()),
-                    tab.cwd.display(),
+                    tab.here().display(),
+                    tab.worktree.as_deref().map(state::folder_name),
                 ));
                 out.push_str(&tab.session.screen_text());
             }
@@ -958,7 +1117,13 @@ impl App {
             Some(Dialog::Name { tab, text, fork }) => format!("name tab={tab} fork={fork} text={text:?}"),
             Some(Dialog::Help(h)) => format!("help page={:?} keys={:?}", h.page, h.keys),
             Some(Dialog::Prefs) => "prefs".to_string(),
+            Some(Dialog::Worktree { repo, text }) => format!("worktree repo={} text={text:?}", repo.display()),
+            Some(Dialog::RemoveWorktree { wt, changes, tabs, branch, .. }) => {
+                format!("remove-worktree {} changes={changes} tabs={} branch={branch}", wt.name(), tabs.len())
+            }
         };
+        let trees: Vec<String> = self.worktrees.values().flatten().map(Worktree::name).collect();
+        out.push_str(&format!("=== worktrees {trees:?}\n"));
         out.push_str(&format!("=== dialog {dialog}\n"));
         out.push_str(&format!("=== intro {:?} pick={:?} keymap={:?}\n", self.intro, self.intro_pick, self.keymap));
         let recent: Vec<String> = self.recent_folders.iter().map(|p| state::tildify(p)).collect();
@@ -975,7 +1140,8 @@ impl App {
             .tabs
             .iter()
             .map(|t| SavedTab {
-                cwd: t.cwd.clone(),
+                // Claude's folder, so a session in a worktree resumes there.
+                cwd: t.here().to_path_buf(),
                 // Resume Claude next launch unless it had exited.
                 claude_session: (t.claude_running
                     || (t.kind == TabKind::Claude && t.status != Some(AgentStatus::Ended)))
@@ -1025,6 +1191,7 @@ impl App {
         }
         match key {
             Key::T => self.new_shell(),
+            Key::E if m.shift => self.ask_worktree(None),
             Key::E => self.new_claude(),
             Key::R => self.resume_claude(None),
             Key::O => self.new_editor(),
@@ -1249,6 +1416,10 @@ impl App {
         let mut clicked: Option<u64> = None;
         let mut folder_clicked: Option<PathBuf> = None;
         let mut resume_in: Option<PathBuf> = None;
+        let mut worktree_in: Option<PathBuf> = None;
+        let mut wt_open: Option<u64> = None;
+        let mut wt_launch: Option<(PathBuf, Launch)> = None;
+        let mut wt_remove: Option<(PathBuf, Worktree)> = None;
         let mut close: Option<u64> = None;
         let mut fork: Option<u64> = None;
         let mut rename: Option<u64> = None;
@@ -1299,16 +1470,22 @@ impl App {
                 if resp.clicked() {
                     folder_clicked = Some(folder.clone());
                 }
+                let is_repo = folder.join(".git").is_dir();
                 resp.context_menu(|ui| {
                     if ui.button("Resume a Claude session…  ⌘R").clicked() {
                         resume_in = Some(folder.clone());
+                    }
+                    if is_repo && ui.button("New worktree with Claude…  ⌘⇧E").clicked() {
+                        worktree_in = Some(folder.clone());
                     }
                 });
 
                 // A collapsed folder keeps its row but lists no sessions.
                 let ids = if collapsed { Vec::new() } else { ids };
-                for id in ids {
-                    let Some(tab) = self.tab(id) else { continue };
+                let trees = if collapsed { Vec::new() } else { self.folder_worktrees(&folder) };
+                let mut draw_tab = |ui: &mut egui::Ui, id: u64| {
+                    let width = ui.available_width();
+                    let Some(tab) = self.tab(id) else { return };
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(22.0)), Sense::click());
                     let painter = ui.painter();
                     let selected = self.active == Some(id);
@@ -1457,6 +1634,88 @@ impl App {
                             close = Some(id);
                         }
                     });
+                };
+                // The repo's own tabs, then each worktree with its tabs under it.
+                for &id in ids.iter().filter(|id| self.tab(**id).is_some_and(|t| t.worktree.is_none())) {
+                    draw_tab(ui, id);
+                }
+                for wt in &trees {
+                    let in_wt: Vec<u64> = ids.iter().copied().filter(|id| self.tab(*id).is_some_and(|t| t.worktree.as_ref() == Some(&wt.path))).collect();
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
+                    let painter = ui.painter();
+                    if resp.hovered() {
+                        painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                    }
+                    let here = in_wt.iter().any(|id| self.active == Some(*id));
+                    let color = if here {
+                        theme::TEXT
+                    } else if in_wt.is_empty() {
+                        theme::MUTED
+                    } else {
+                        Color32::from_gray(0xa8)
+                    };
+                    draw_branch_icon(painter, rect.left_center() + Vec2::new(s(22.0), 0.0), z, color);
+                    let name = wt.name();
+                    // Claude's worktrees are on `worktree-<name>`, which says nothing new.
+                    let branch = match wt.branch.as_deref() {
+                        None => Some("detached".to_string()),
+                        Some(b) if b == name || *b == format!("worktree-{name}") => None,
+                        Some(b) => Some(b.to_string()),
+                    };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&name, 0.0, egui::TextFormat::simple(FontId::proportional(s(12.0)), color));
+                    if let Some(branch) = &branch {
+                        job.append(branch, s(6.0), egui::TextFormat::simple(FontId::proportional(s(10.5)), theme::MUTED));
+                    }
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(34.0) - 8.0);
+                    let galley = painter.layout_job(job);
+                    painter.galley(Pos2::new(rect.left() + s(34.0), rect.center().y - galley.size().y / 2.0), galley, color);
+
+                    let mut tip = vec![format!("Worktree at {}", state::tildify(&wt.path))];
+                    tip.push(match &wt.branch {
+                        Some(b) => format!("on branch {b}"),
+                        None => "HEAD detached".into(),
+                    });
+                    if let worktree::Lock::Other(reason) = wt.lock() {
+                        tip.push(if reason.is_empty() { "locked".into() } else { format!("locked: {reason}") });
+                    }
+                    tip.push(if in_wt.is_empty() {
+                        "No tabs here. Right-click to open one, or to remove the worktree.".into()
+                    } else {
+                        "Right-click to open a tab here, or to remove the worktree.".into()
+                    });
+                    let resp = resp.on_hover_text(tip.join("\n"));
+                    if resp.clicked()
+                        && let Some(&last) = in_wt.last()
+                    {
+                        wt_open = Some(last);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("New shell here").clicked() {
+                            wt_launch = Some((wt.path.clone(), Launch::Shell));
+                        }
+                        if ui.button("New Claude session here").clicked() {
+                            wt_launch = Some((wt.path.clone(), Launch::Claude(ClaudeLaunch::New)));
+                        }
+                        if ui.button("Resume a Claude session here…").clicked() {
+                            wt_launch = Some((wt.path.clone(), Launch::Claude(ClaudeLaunch::Pick)));
+                        }
+                        ui.separator();
+                        if ui.button("Remove worktree…").clicked() {
+                            wt_remove = Some((folder.clone(), wt.clone()));
+                        }
+                    });
+                    if !in_wt.is_empty() {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().indent = s(12.0);
+                            ui.visuals_mut().indent_has_left_vline = false;
+                            ui.indent(&wt.path, |ui| {
+                                for id in in_wt {
+                                    draw_tab(ui, id);
+                                }
+                            });
+                        });
+                    }
                 }
                 ui.add_space(s(8.0));
             }
@@ -1472,6 +1731,18 @@ impl App {
         }
         if let Some(folder) = resume_in {
             self.resume_claude(Some(folder));
+        }
+        if let Some(repo) = worktree_in {
+            self.ask_worktree(Some(repo));
+        }
+        if let Some(id) = wt_open {
+            self.activate(id);
+        }
+        if let Some((dir, launch)) = wt_launch {
+            self.spawn(dir, launch);
+        }
+        if let Some((repo, wt)) = wt_remove {
+            self.ask_remove_worktree(repo, wt);
         }
         if let Some(tab) = toggle.and_then(|id| self.tab_mut(id)) {
             tab.expanded = !tab.expanded;
@@ -1662,12 +1933,12 @@ impl App {
                 .transcript
                 .clone()
                 .filter(|t| t.file_stem().is_some_and(|s| s.to_string_lossy() == *id))
-                .or_else(|| claude::transcript_path(&tab.cwd, id))?;
+                .or_else(|| claude::transcript_path(tab.here(), id))?;
             // A fork's transcript only appears with its first new message.
             // Until then everything it knows is the parent's.
             if !path.exists()
                 && let Some(parent) = tab.forked_from.as_deref().filter(|p| *p != "latest")
-                && let Some(parent_path) = claude::transcript_path(&tab.cwd, parent)
+                && let Some(parent_path) = claude::transcript_path(tab.here(), parent)
             {
                 return Some((parent_path, id.clone()));
             }
@@ -1675,7 +1946,7 @@ impl App {
         }
         // A hand-started claude never told us its session; assume the most
         // recently active one in this folder.
-        if tab.claude_running { prompts::latest_transcript(&tab.cwd) } else { None }
+        if tab.claude_running { prompts::latest_transcript(tab.here()) } else { None }
     }
 
     /// Reads what's new in every Claude tab's transcript. Each log keeps its
@@ -1953,7 +2224,7 @@ impl App {
         text_area.max.x = prefs_rect.left() - PAD;
         let painter = ui.painter_at(text_area);
         let Some(tab) = self.active_tab() else { return };
-        let mut text = state::tildify(&tab.cwd);
+        let mut text = state::tildify(tab.here());
         if let Some(parent) = tab.forked_from.as_deref() {
             if parent == "latest" {
                 text.push_str("   ↳ fork of the latest session");
@@ -2372,6 +2643,16 @@ impl eframe::App for App {
     }
 }
 
+/// The sidebar folder for a tab working in `dir`, and the linked worktree
+/// it's in, if any. A worktree goes under its main repo.
+fn place(dir: &Path) -> (PathBuf, Option<PathBuf>) {
+    let root = state::group_root(dir);
+    match worktree::main_repo(&root) {
+        Some(main) => (main, Some(root)),
+        None => (root, None),
+    }
+}
+
 /// Asked before the fork, so it came with the parent's conversation.
 fn is_inherited(p: &prompts::Prompt, forked_at: Option<&str>) -> bool {
     p.inherited || forked_at.is_some_and(|f| p.timestamp.as_deref().is_some_and(|t| t < f))
@@ -2385,6 +2666,19 @@ fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool, zoom: f32) {
         vec![c + Vec2::new(-2.0, -3.5) * zoom, c + Vec2::new(2.5, 0.0) * zoom, c + Vec2::new(-2.0, 3.5) * zoom]
     };
     painter.add(egui::Shape::convex_polygon(points, theme::MUTED, Stroke::NONE));
+}
+
+/// A git branch: a trunk, and a branch curving off it to the right.
+fn draw_branch_icon(painter: &egui::Painter, c: Pos2, zoom: f32, color: Color32) {
+    let p = |x: f32, y: f32| c + Vec2::new(x, y) * zoom;
+    let stroke = Stroke::new(1.2 * zoom, color);
+    let (bottom, top, tip) = (p(-3.0, 4.5), p(-3.0, -4.5), p(3.5, -2.5));
+    painter.line_segment([bottom, top], stroke);
+    let curve = [tip, p(3.5, 2.0), p(-3.0, 2.0)];
+    painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(curve, false, Color32::TRANSPARENT, stroke));
+    for dot in [bottom, top, tip] {
+        painter.circle_filled(dot, 1.6 * zoom, color);
+    }
 }
 
 fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
@@ -2499,7 +2793,7 @@ fn unseen_color(tab: &Tab) -> Color32 {
 }
 
 fn tab_tooltip(tab: &Tab) -> String {
-    let mut lines = vec![state::tildify(&tab.cwd)];
+    let mut lines = vec![state::tildify(tab.here())];
     if let Some(id) = &tab.claude_session {
         lines.push(format!("session {id}"));
     }
