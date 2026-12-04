@@ -41,6 +41,9 @@ const PROMPTS_WIDTH: f32 = 320.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const PAD: f32 = 8.0;
 const DEFAULT_FONT_SIZE: f32 = 13.0;
+/// How far the sidebar and the ⌘P panel zoom out and in.
+const ZOOM_MIN: f32 = 0.75;
+const ZOOM_MAX: f32 = 2.0;
 const POLL_EVERY: Duration = Duration::from_millis(400);
 /// Recent folders kept for the ⌘N picker.
 const RECENT_MAX: usize = 30;
@@ -71,6 +74,9 @@ struct Tab {
     /// What's in the foreground right now, e.g. "zsh", "claude", "npm".
     foreground: String,
     claude_running: bool,
+    /// Claude was in the foreground at the last poll. (`claude_running` is
+    /// also set for a Claude tab before Claude has started.)
+    claude_seen: bool,
     /// Our own editor (`huckit edit`) is in the foreground, so ⌘ keys go to it.
     editor_running: bool,
     status: Option<AgentStatus>,
@@ -158,7 +164,14 @@ pub struct App {
     last_in_folder: HashMap<PathBuf, u64>,
     collapsed_folders: Vec<PathBuf>,
     sidebar_width: f32,
+    /// The terminal's font size. The sidebar and the ⌘P panel zoom on their
+    /// own: ⌘= and ⌘- act on whichever the pointer is over.
     font_size: f32,
+    sidebar_zoom: f32,
+    prompts_zoom: f32,
+    /// Where the sidebar and the ⌘P panel were drawn last frame.
+    sidebar_rect: Rect,
+    prompts_rect: Option<Rect>,
     metrics: Option<Metrics>,
     waker: Waker,
     hooks_dir: PathBuf,
@@ -264,6 +277,10 @@ impl App {
             collapsed_folders: Vec::new(),
             sidebar_width: SIDEBAR_WIDTH,
             font_size: DEFAULT_FONT_SIZE,
+            sidebar_zoom: 1.0,
+            prompts_zoom: 1.0,
+            sidebar_rect: Rect::NOTHING,
+            prompts_rect: None,
             metrics: None,
             waker,
             hooks_dir,
@@ -323,6 +340,9 @@ impl App {
             None
         };
         self.sidebar_width = saved.sidebar_width.unwrap_or(SIDEBAR_WIDTH).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        self.font_size = saved.font_size.unwrap_or(DEFAULT_FONT_SIZE).clamp(8.0, 32.0);
+        self.sidebar_zoom = saved.sidebar_zoom.unwrap_or(1.0).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.prompts_zoom = saved.prompts_zoom.unwrap_or(1.0).clamp(ZOOM_MIN, ZOOM_MAX);
         let mut ids = Vec::new();
         for tab in saved.tabs {
             if !tab.cwd.is_dir() {
@@ -392,7 +412,9 @@ impl App {
                     ClaudeLaunch::Fork { parent, .. } => parent.clone().or_else(|| Some("latest".into())),
                     _ => None,
                 };
-                (TabKind::Claude, Some(cl.command_line(&session_id)), Some(session_id), parent)
+                // Which session gets picked isn't known until Claude says.
+                let known = (!matches!(cl, ClaudeLaunch::Pick)).then_some(session_id.clone());
+                (TabKind::Claude, Some(cl.command_line(&session_id)), known, parent)
             }
         };
 
@@ -436,6 +458,7 @@ impl App {
             forked_from,
             foreground: procinfo::short_name(&session::user_shell()),
             claude_running: kind == TabKind::Claude,
+            claude_seen: false,
             editor_running: kind == TabKind::Editor,
             status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
             status_at: None,
@@ -548,6 +571,13 @@ impl App {
     fn new_claude(&mut self) {
         let cwd = self.current_cwd();
         self.spawn(cwd, Launch::Claude(ClaudeLaunch::New));
+    }
+
+    /// ⌘R: pick a past Claude session of this folder to resume, from
+    /// Claude's own list.
+    fn resume_claude(&mut self, cwd: Option<PathBuf>) {
+        let cwd = cwd.unwrap_or_else(|| self.current_cwd());
+        self.spawn(cwd, Launch::Claude(ClaudeLaunch::Pick));
     }
 
     /// ⌘D: ask what to call a fork of the active session, then fork it.
@@ -794,6 +824,7 @@ impl App {
         let mut regrouped = false;
         let mut moved_to: Vec<PathBuf> = Vec::new();
         let mut session_changed = false;
+        let mut switched: Vec<u64> = Vec::new();
         let window_focused = self.window_focused;
         let active = self.active;
         for tab in &mut self.tabs {
@@ -816,6 +847,18 @@ impl App {
             let fg = procinfo::foreground_pgid(tab.session.master_fd).and_then(procinfo::exe_path);
             if let Some(path) = fg {
                 tab.claude_running = procinfo::is_claude_exe(&path);
+                // Claude left before a session began, so no SessionEnd hook
+                // comes: Esc in ⌘R's list, or a folder it wasn't trusted in.
+                // (One that did begin may just have handed the terminal to
+                // an editor for a moment.)
+                if tab.claude_seen
+                    && !tab.claude_running
+                    && tab.claude_session.is_none()
+                    && tab.status.is_some_and(|s| s != AgentStatus::Ended)
+                {
+                    tab.status = Some(AgentStatus::Ended);
+                }
+                tab.claude_seen = tab.claude_running;
                 tab.editor_running = self_exe.as_deref() == Some(path.as_str());
                 tab.foreground = procinfo::short_name(&path);
             }
@@ -827,6 +870,7 @@ impl App {
                 if hook.session_id.is_some() && hook.session_id != tab.claude_session {
                     tab.claude_session = hook.session_id;
                     session_changed = true;
+                    switched.push(tab.id);
                 }
                 if hook.transcript.is_some() {
                     tab.transcript = hook.transcript;
@@ -858,6 +902,15 @@ impl App {
         }
         if session_changed {
             self.mark_dirty();
+        }
+        // ⌘R can pick a session another tab already has open. Two Claudes
+        // writing one conversation get tangled, so say so.
+        for id in switched {
+            let Some(session) = self.tab(id).and_then(|t| t.claude_session.clone()) else { continue };
+            if let Some(other) = self.tabs.iter().find(|t| t.id != id && t.claude_live() && t.claude_session.as_deref() == Some(&session)) {
+                let label = other.label();
+                self.toast(format!("That session is also open in “{}”", truncate(&label, 40)));
+            }
         }
         if regrouped {
             self.cleanup_folders();
@@ -947,6 +1000,9 @@ impl App {
             check_updates: Some(self.check_updates),
             recent_folders: self.recent_folders.clone(),
             keymap: self.keymap,
+            font_size: Some(self.font_size),
+            sidebar_zoom: Some(self.sidebar_zoom),
+            prompts_zoom: Some(self.prompts_zoom),
         });
         self.dirty_since = None;
     }
@@ -970,6 +1026,7 @@ impl App {
         match key {
             Key::T => self.new_shell(),
             Key::E => self.new_claude(),
+            Key::R => self.resume_claude(None),
             Key::O => self.new_editor(),
             Key::D => self.ask_fork(),
             Key::N => self.ask_folder(),
@@ -1000,9 +1057,9 @@ impl App {
             Key::OpenBracket | Key::OpenCurlyBracket if m.shift => self.cycle_tab_in_folder(-1),
             Key::ArrowDown if m.alt => self.cycle_tab_in_folder(1),
             Key::ArrowUp if m.alt => self.cycle_tab_in_folder(-1),
-            Key::Equals | Key::Plus => self.set_font_size(self.font_size + 1.0),
-            Key::Minus => self.set_font_size(self.font_size - 1.0),
-            Key::Num0 => self.set_font_size(DEFAULT_FONT_SIZE),
+            Key::Equals | Key::Plus => self.zoom(ctx, Some(true)),
+            Key::Minus => self.zoom(ctx, Some(false)),
+            Key::Num0 => self.zoom(ctx, None),
             _ => {
                 let n = match key {
                     Key::Num1 => 1, Key::Num2 => 2, Key::Num3 => 3, Key::Num4 => 4, Key::Num5 => 5,
@@ -1021,9 +1078,32 @@ impl App {
         true
     }
 
-    fn set_font_size(&mut self, size: f32) {
-        self.font_size = size.clamp(8.0, 32.0);
-        self.metrics = None;
+    /// ⌘= / ⌘- / ⌘0: bigger, smaller, or back to normal, for the pane under
+    /// the pointer. Each pane keeps its own size.
+    fn zoom(&mut self, ctx: &egui::Context, bigger: Option<bool>) {
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let over = |rect: Option<Rect>| pointer.is_some_and(|p| rect.is_some_and(|r| r.contains(p)));
+        let step = |zoom: f32| match bigger {
+            Some(true) => ((zoom * 1.1 * 20.0).round() / 20.0).clamp(ZOOM_MIN, ZOOM_MAX),
+            Some(false) => ((zoom / 1.1 * 20.0).round() / 20.0).clamp(ZOOM_MIN, ZOOM_MAX),
+            None => 1.0,
+        };
+        if over(Some(self.sidebar_rect)) {
+            self.sidebar_zoom = step(self.sidebar_zoom);
+            self.toast(format!("Sidebar {:.0}%", self.sidebar_zoom * 100.0));
+        } else if over(self.prompts_rect) {
+            self.prompts_zoom = step(self.prompts_zoom);
+            self.toast(format!("Prompts panel {:.0}%", self.prompts_zoom * 100.0));
+        } else {
+            let size = match bigger {
+                Some(true) => self.font_size + 1.0,
+                Some(false) => self.font_size - 1.0,
+                None => DEFAULT_FONT_SIZE,
+            };
+            self.font_size = size.clamp(8.0, 32.0);
+            self.metrics = None;
+        }
+        self.mark_dirty();
     }
 
     fn write_to_active(&self, bytes: Vec<u8>) {
@@ -1168,6 +1248,7 @@ impl App {
         ui.add_space(HEADER_HEIGHT + 4.0);
         let mut clicked: Option<u64> = None;
         let mut folder_clicked: Option<PathBuf> = None;
+        let mut resume_in: Option<PathBuf> = None;
         let mut close: Option<u64> = None;
         let mut fork: Option<u64> = None;
         let mut rename: Option<u64> = None;
@@ -1177,12 +1258,16 @@ impl App {
         let mut copy: Option<String> = None;
         let active_group = self.active_tab().map(|t| t.group.clone());
         let width = ui.available_width();
+        // Everything below scales with the sidebar's own zoom (⌘= over it).
+        let z = self.sidebar_zoom;
+        // Whole eighths of a point, so rows stay on egui's layout grid.
+        let s = |v: f32| (v * z * 8.0).round() / 8.0;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (n, (folder, ids)) in self.folders().into_iter().enumerate() {
                 let is_active_folder = active_group.as_ref() == Some(&folder);
                 let collapsed = self.collapsed_folders.contains(&folder);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(24.0)), Sense::click());
                 let painter = ui.painter();
                 if resp.hovered() {
                     painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
@@ -1191,22 +1276,22 @@ impl App {
                 // Stop short of the ⌘N shortcut (and the arrow after the name).
                 let mut job = egui::text::LayoutJob::single_section(
                     state::folder_name(&folder),
-                    egui::TextFormat::simple(FontId::new(13.0, FontFamily::Name(render::BOLD_FAMILY.into())), name_color),
+                    egui::TextFormat::simple(FontId::new(s(13.0), FontFamily::Name(render::BOLD_FAMILY.into())), name_color),
                 );
-                job.wrap = egui::text::TextWrapping::truncate_at_width(width - 10.0 - 40.0 - if collapsed { 16.0 } else { 0.0 });
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width - 10.0 - s(40.0) - if collapsed { s(16.0) } else { 0.0 });
                 let galley = painter.layout_job(job);
                 let name_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley.size());
                 painter.galley(name_rect.min, galley, name_color);
                 // Only a closed folder shows the arrow, just after the name. Clicking the row toggles it.
                 if collapsed {
-                    draw_disclosure(painter, Pos2::new(name_rect.right() + 9.0, rect.center().y), false);
+                    draw_disclosure(painter, Pos2::new(name_rect.right() + s(9.0), rect.center().y), false, z);
                 }
                 if n < 9 {
                     painter.text(
                         rect.right_center() - Vec2::new(10.0, 0.0),
                         Align2::RIGHT_CENTER,
                         format!("⌘{}", n + 1),
-                        FontId::proportional(11.0),
+                        FontId::proportional(s(11.0)),
                         theme::MUTED,
                     );
                 }
@@ -1214,12 +1299,17 @@ impl App {
                 if resp.clicked() {
                     folder_clicked = Some(folder.clone());
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Resume a Claude session…  ⌘R").clicked() {
+                        resume_in = Some(folder.clone());
+                    }
+                });
 
                 // A collapsed folder keeps its row but lists no sessions.
                 let ids = if collapsed { Vec::new() } else { ids };
                 for id in ids {
                     let Some(tab) = self.tab(id) else { continue };
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(22.0)), Sense::click());
                     let painter = ui.painter();
                     let selected = self.active == Some(id);
                     if selected {
@@ -1229,10 +1319,10 @@ impl App {
                     }
                     let (icon, icon_color) = status_icon(tab, now);
                     painter.text(
-                        rect.left_center() + Vec2::new(22.0, 0.0),
+                        rect.left_center() + Vec2::new(s(22.0), 0.0),
                         Align2::CENTER_CENTER,
                         icon,
-                        FontId::monospace(12.0),
+                        FontId::monospace(s(12.0)),
                         icon_color,
                     );
                     let text_color = if selected { theme::TEXT } else { Color32::from_gray(0xa8) };
@@ -1246,25 +1336,25 @@ impl App {
                         .unwrap_or_default();
                     let prompts = log.filter(|_| !own.is_empty());
                     // Leave room on the right for the unseen dot and the prompt count.
-                    let right = 8.0 + if tab.unseen { 14.0 } else { 0.0 } + if prompts.is_some() && !tab.expanded { 20.0 } else { 0.0 };
+                    let right = 8.0 + if tab.unseen { s(14.0) } else { 0.0 } + if prompts.is_some() && !tab.expanded { s(20.0) } else { 0.0 };
                     let mut job = egui::text::LayoutJob::single_section(
                         tab.label(),
-                        egui::TextFormat::simple(FontId::proportional(12.5), text_color),
+                        egui::TextFormat::simple(FontId::proportional(s(12.5)), text_color),
                     );
-                    job.wrap = egui::text::TextWrapping::truncate_at_width(width - 34.0 - right);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(34.0) - right);
                     let galley = painter.layout_job(job);
-                    painter.galley(Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0), galley, text_color);
+                    painter.galley(Pos2::new(rect.left() + s(34.0), rect.center().y - galley.size().y / 2.0), galley, text_color);
                     if tab.unseen {
-                        painter.circle_filled(rect.right_center() - Vec2::new(12.0, 0.0), 3.5, unseen_color(tab));
+                        painter.circle_filled(rect.right_center() - Vec2::new(s(12.0), 0.0), s(3.5), unseen_color(tab));
                     }
                     if prompts.is_some() {
-                        draw_disclosure(painter, rect.left_center() + Vec2::new(9.0, 0.0), tab.expanded);
+                        draw_disclosure(painter, rect.left_center() + Vec2::new(s(9.0), 0.0), tab.expanded, z);
                         if !tab.expanded {
                             painter.text(
-                                rect.right_center() - Vec2::new(if tab.unseen { 24.0 } else { 10.0 }, 0.0),
+                                rect.right_center() - Vec2::new(if tab.unseen { s(24.0) } else { s(10.0) }, 0.0),
                                 Align2::RIGHT_CENTER,
                                 own.len().to_string(),
-                                FontId::proportional(10.5),
+                                FontId::proportional(s(10.5)),
                                 theme::MUTED,
                             );
                         }
@@ -1272,7 +1362,7 @@ impl App {
 
                     let resp = resp.on_hover_text(tab_tooltip(tab));
                     if resp.clicked() {
-                        let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < rect.left() + 16.0);
+                        let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < rect.left() + s(16.0));
                         if on_arrow && prompts.is_some() {
                             toggle = Some(id);
                         } else {
@@ -1282,20 +1372,20 @@ impl App {
                     // The open session shows what it runs on, unless its list is folded away.
                     let model = log.and_then(|l| l.model.as_deref()).filter(|_| selected && tab.expanded && tab.claude_live());
                     if let Some(model) = model {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::hover());
                         let painter = ui.painter();
                         if prompts.is_some() {
-                            let x = r.left() + 22.0;
+                            let x = r.left() + s(22.0);
                             painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
                         }
                         let effort = log.and_then(|l| l.effort.as_deref());
-                        let mut x = r.left() + 34.0;
-                        x = draw_badge(painter, Pos2::new(x, r.center().y), &prompts::model_label(model), theme::CLAUDE).right() + 5.0;
+                        let mut x = r.left() + s(34.0);
+                        x = draw_badge(painter, Pos2::new(x, r.center().y), &prompts::model_label(model), theme::CLAUDE, z).right() + s(5.0);
                         if let Some(effort) = effort {
                             // In a narrow sidebar, just the level.
                             let long = format!("{effort} effort");
-                            let fits = painter.layout_no_wrap(long.clone(), FontId::proportional(10.5), Color32::WHITE).size().x + 12.0 <= r.right() - x;
-                            draw_badge(painter, Pos2::new(x, r.center().y), if fits { &long } else { effort }, effort_color(effort));
+                            let fits = painter.layout_no_wrap(long.clone(), FontId::proportional(s(10.5)), Color32::WHITE).size().x + s(12.0) <= r.right() - x;
+                            draw_badge(painter, Pos2::new(x, r.center().y), if fits { &long } else { effort }, effort_color(effort), z);
                         }
                         resp.on_hover_text(match effort {
                             Some(effort) => format!("{model}, {effort} effort\nfrom Claude's latest reply"),
@@ -1306,13 +1396,13 @@ impl App {
                         let total = own.len();
                         let from = if tab.all_prompts { 0 } else { total.saturating_sub(TREE_LATEST) };
                         if from > 0 {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, s(18.0)), Sense::click());
                             let color = if resp.hovered() { theme::TEXT } else { theme::MUTED };
                             ui.painter().text(
-                                r.left_center() + Vec2::new(34.0, 0.0),
+                                r.left_center() + Vec2::new(s(34.0), 0.0),
                                 Align2::LEFT_CENTER,
                                 format!("⋯ {from} earlier"),
-                                FontId::proportional(11.0),
+                                FontId::proportional(s(11.0)),
                                 color,
                             );
                             if resp.clicked() {
@@ -1320,26 +1410,26 @@ impl App {
                             }
                         }
                         for (k, &(i, prompt)) in own.iter().enumerate().skip(from) {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, s(19.0)), Sense::click());
                             let painter = ui.painter();
                             if resp.hovered() {
                                 painter.rect_filled(r, 4.0, theme::SIDEBAR_HOVER);
                             }
                             // Tree guide under the status icon.
-                            let x = r.left() + 22.0;
+                            let x = r.left() + s(22.0);
                             let last = k + 1 == total;
                             let bottom = if last { r.center().y } else { r.bottom() };
                             painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, bottom)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
-                            painter.line_segment([Pos2::new(x, r.center().y), Pos2::new(x + 6.0, r.center().y)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+                            painter.line_segment([Pos2::new(x, r.center().y), Pos2::new(x + s(6.0), r.center().y)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
                             let color = if resp.hovered() { theme::TEXT } else { Color32::from_gray(0x9a) };
                             let first_line = prompt.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                             let mut job = egui::text::LayoutJob::single_section(
                                 first_line.split_whitespace().collect::<Vec<_>>().join(" "),
-                                egui::TextFormat::simple(FontId::proportional(11.5), color),
+                                egui::TextFormat::simple(FontId::proportional(s(11.5)), color),
                             );
-                            job.wrap = egui::text::TextWrapping::truncate_at_width(width - 34.0 - 8.0);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(34.0) - 8.0);
                             let galley = painter.layout_job(job);
-                            let pos = Pos2::new(r.left() + 34.0, r.center().y - galley.size().y / 2.0);
+                            let pos = Pos2::new(r.left() + s(34.0), r.center().y - galley.size().y / 2.0);
                             painter.galley(pos, galley, color);
 
                             let when = prompt.timestamp.as_deref().and_then(prompts::format_time).unwrap_or_default();
@@ -1353,7 +1443,7 @@ impl App {
                                 }
                             });
                         }
-                        ui.add_space(2.0);
+                        ui.add_space(s(2.0));
                     }
                     let is_claude = tab.is_claude();
                     resp.context_menu(|ui| {
@@ -1368,7 +1458,7 @@ impl App {
                         }
                     });
                 }
-                ui.add_space(8.0);
+                ui.add_space(s(8.0));
             }
         });
 
@@ -1379,6 +1469,9 @@ impl App {
             } else {
                 self.collapse_folder(&folder);
             }
+        }
+        if let Some(folder) = resume_in {
+            self.resume_claude(Some(folder));
         }
         if let Some(tab) = toggle.and_then(|id| self.tab_mut(id)) {
             tab.expanded = !tab.expanded;
@@ -1495,11 +1588,11 @@ impl App {
                     if matches!(phase, Phase::Downloading(_)) {
                         ui.add(egui::Spinner::new().size(11.0));
                     }
-                    ui.label(egui::RichText::new(title).size(12.0).color(theme::TEXT));
+                    ui.label(egui::RichText::new(title).size(12.0 * self.sidebar_zoom).color(theme::TEXT));
                 });
                 if let Some(detail) = detail {
                     let color = if matches!(phase, Phase::Failed { .. }) { theme::NEEDS_INPUT } else { theme::BUSY };
-                    ui.label(egui::RichText::new(detail).size(11.0).color(color));
+                    ui.label(egui::RichText::new(detail).size(11.0 * self.sidebar_zoom).color(color));
                 }
                 let Some(release) = release else {
                     ui.horizontal(|ui| {
@@ -2214,23 +2307,30 @@ impl eframe::App for App {
             .size_range(SIDEBAR_MIN..=SIDEBAR_MAX)
             .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(8, 6)))
             .show(ui, |ui| {
+                scale_style(ui, self.sidebar_zoom);
                 egui::Panel::bottom("sidebar-footer")
                     .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(2, 6)))
                     .show(ui, |ui| self.footer(ui));
                 self.sidebar(ui);
             });
+        self.sidebar_rect = sidebar.response.rect;
         let width = sidebar.response.rect.width();
         if (width - self.sidebar_width).abs() >= 0.5 {
             self.sidebar_width = width;
             self.mark_dirty();
         }
 
+        self.prompts_rect = None;
         if self.show_prompts {
-            egui::Panel::right("prompts")
+            let panel = egui::Panel::right("prompts")
                 .resizable(false)
-                .exact_size(PROMPTS_WIDTH)
+                .exact_size(PROMPTS_WIDTH * self.prompts_zoom)
                 .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(10, 6)))
-                .show(ui, |ui| self.prompts_panel(ui));
+                .show(ui, |ui| {
+                    scale_style(ui, self.prompts_zoom);
+                    self.prompts_panel(ui);
+                });
+            self.prompts_rect = Some(panel.response.rect);
         }
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -2278,11 +2378,11 @@ fn is_inherited(p: &prompts::Prompt, forked_at: Option<&str>) -> bool {
 }
 
 /// A small triangle: pointing right when collapsed, down when open.
-fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool) {
+fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool, zoom: f32) {
     let points = if open {
-        vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(3.5, -2.0), c + Vec2::new(0.0, 2.5)]
+        vec![c + Vec2::new(-3.5, -2.0) * zoom, c + Vec2::new(3.5, -2.0) * zoom, c + Vec2::new(0.0, 2.5) * zoom]
     } else {
-        vec![c + Vec2::new(-2.0, -3.5), c + Vec2::new(2.5, 0.0), c + Vec2::new(-2.0, 3.5)]
+        vec![c + Vec2::new(-2.0, -3.5) * zoom, c + Vec2::new(2.5, 0.0) * zoom, c + Vec2::new(-2.0, 3.5) * zoom]
     };
     painter.add(egui::Shape::convex_polygon(points, theme::MUTED, Stroke::NONE));
 }
@@ -2369,14 +2469,14 @@ fn open_url(url: &str) {
 }
 
 /// A small rounded label, left-aligned at `left`. Returns its rect.
-fn draw_badge(painter: &egui::Painter, left: Pos2, text: &str, color: Color32) -> Rect {
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), color);
+fn draw_badge(painter: &egui::Painter, left: Pos2, text: &str, color: Color32, zoom: f32) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5 * zoom), color);
     let rect = Rect::from_min_size(
-        Pos2::new(left.x, left.y - galley.size().y / 2.0 - 2.0),
-        galley.size() + Vec2::new(12.0, 4.0),
+        Pos2::new(left.x, left.y - galley.size().y / 2.0 - 2.0 * zoom),
+        galley.size() + Vec2::new(12.0, 4.0) * zoom,
     );
-    painter.rect_filled(rect, 4.0, color.gamma_multiply(0.14));
-    painter.galley(rect.min + Vec2::new(6.0, 2.0), galley, color);
+    painter.rect_filled(rect, 4.0 * zoom, color.gamma_multiply(0.14));
+    painter.galley(rect.min + Vec2::new(6.0, 2.0) * zoom, galley, color);
     rect
 }
 
@@ -2471,8 +2571,29 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Draws `ui`'s widgets and text `zoom` times their normal size.
+fn scale_style(ui: &mut egui::Ui, zoom: f32) {
+    if zoom == 1.0 {
+        return;
+    }
+    // Whole eighths of a point, so widgets stay on egui's layout grid.
+    let s = |v: f32| (v * zoom * 8.0).round() / 8.0;
+    let v = |v: Vec2| Vec2::new(s(v.x), s(v.y));
+    let style = ui.style_mut();
+    for font in style.text_styles.values_mut() {
+        font.size *= zoom;
+    }
+    let spacing = &mut style.spacing;
+    spacing.item_spacing = v(spacing.item_spacing);
+    spacing.button_padding = v(spacing.button_padding);
+    spacing.interact_size = v(spacing.interact_size);
+    spacing.icon_width = s(spacing.icon_width);
+    spacing.icon_width_inner = s(spacing.icon_width_inner);
+    spacing.icon_spacing = s(spacing.icon_spacing);
+}
+
 fn setup_style(ctx: &egui::Context) {
-    // ⌘= / ⌘- / ⌘0 change the terminal font size, not egui's zoom.
+    // ⌘= / ⌘- / ⌘0 size each pane on its own (App::zoom), not egui's zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.set_visuals(egui::Visuals::dark());
     ctx.global_style_mut(|style| {

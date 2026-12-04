@@ -145,14 +145,18 @@ fn basics(ui: &mut egui::Ui) {
         ui,
         &[
             ("⌘T", "A new shell in this tab's folder."),
-            ("⌘N", "A new tab in a folder you pick. Recent folders come first; type to search, or type a path. ⌘Enter starts Claude there."),
+            ("⌘N", "A new tab in a folder you pick. Recent folders come first; type to search, or type a path like Desktop/site. Tab looks inside the selected folder. ⌘Enter starts Claude there."),
             ("⌘1 … ⌘9", "Jump to a folder. ⌘9 is always the last one."),
             ("⌃Tab", "The next folder. ⌃⇧Tab goes back."),
             ("⌘⇧]  ⌘⇧[", "The next or previous tab in this folder."),
             ("⌘W", "Close the tab."),
         ],
     );
-    para(ui, "Right-click a tab to rename it. Drag the sidebar's right edge to make it wider.");
+    para(
+        ui,
+        "Right-click a tab to rename it. Drag the sidebar's right edge to make it wider. ⌘= and ⌘- with the \
+         pointer over the sidebar make its text bigger or smaller, apart from the terminal's.",
+    );
     section(ui, "What the sidebar icons mean");
     let spinner = "⠋";
     keys(
@@ -186,6 +190,7 @@ fn claude(ui: &mut egui::Ui) {
         ui,
         &[
             ("⌘E", "Start Claude in this tab's folder."),
+            ("⌘R", "Resume a past session of this folder, from Claude's list. ⌃A there shows every folder's."),
             ("⌘D", "Fork this session into a new tab, after naming it. The new tab has the whole conversation; the original carries on untouched."),
             ("⌘P", "Show or hide the panel of everything you've asked this session, with times."),
             ("⇧Enter", "A new line in your prompt, without sending it."),
@@ -347,6 +352,7 @@ fn all_keys(ui: &mut egui::Ui) {
             ("⌘T", "New shell in this tab's folder."),
             ("⌘N", "New tab in a folder you pick. ⌘Enter starts Claude there."),
             ("⌘E", "New Claude session in this tab's folder."),
+            ("⌘R", "Resume a past Claude session of this folder."),
             ("⌘O", "Edit files in this tab's folder."),
             ("⌘D", "Fork the Claude session into a new tab."),
             ("⌘P", "Show or hide what you asked this Claude session."),
@@ -363,7 +369,7 @@ fn all_keys(ui: &mut egui::Ui) {
             ("⌘C  ⌘V", "Copy the selection, paste."),
             ("⌘K", "Clear the scrollback."),
             ("⌘-click", "Open the link under the pointer."),
-            ("⌘=  ⌘-  ⌘0", "Bigger, smaller, default font size."),
+            ("⌘=  ⌘-  ⌘0", "Bigger, smaller, normal size, for the pane under the pointer: the terminal, the sidebar or the ⌘P panel."),
             ("⇧Enter", "A newline in Claude's prompt, without sending."),
         ],
     );

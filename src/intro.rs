@@ -93,6 +93,7 @@ const CARDS: [Card; STEPS - 1] = [
         notice: false,
         lines: &[
             key("⌘E", "Start Claude Code in this folder. It needs the claude command on your PATH."),
+            key("⌘R", "Pick a past Claude session of this folder to resume."),
             key("⌘D", "Fork the current session into a new tab, and name it. The conversation carries over."),
             key("⌘P", "List every prompt you've sent this session, to find where you asked something."),
             plain("Shift+Enter starts a new line in Claude without sending."),

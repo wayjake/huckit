@@ -82,8 +82,9 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | Key | Does |
 |---|---|
 | ⌘T | New shell in the current tab's folder |
-| ⌘N | New shell in a folder you pick: recent folders first, then `~`. Type to search, or type a path (Tab looks inside). ⌘Enter starts Claude there instead |
+| ⌘N | New shell in a folder you pick: recent folders first, then `~`. Type to search, or type a path such as `Desktop/site` (Tab looks inside the selected folder). ⌘Enter starts Claude there instead |
 | ⌘E | New Claude session in the current tab's folder |
+| ⌘R | Resume a past Claude session of the current tab's folder, from Claude's own list (⌃A there shows every folder's). Right-clicking a folder in the sidebar offers it too |
 | ⌘O | Edit files in the current tab's folder (see [Editor](#editor)) |
 | ⌘D | Fork the current Claude session into a new tab, after asking what to call it |
 | ⌘P | Show or hide the panel of what you asked this Claude session |
@@ -94,7 +95,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘C / ⌘V | Copy selection / paste |
 | ⌘K | Clear scrollback |
 | ⌘-click | Open the link under the pointer (hold ⌘ to see it underlined) |
-| ⌘= / ⌘- / ⌘0 | Font size |
+| ⌘= / ⌘- / ⌘0 | Bigger, smaller, normal size for the pane under the pointer: the terminal's font, the sidebar, or the ⌘P panel. Each keeps its own size |
 | ⌘, | Preferences: the editor's keys, and update checks |
 | ⌘/ | Help: how Huckit works, and every key. The **?** at the top right opens it too |
 
@@ -234,7 +235,7 @@ reply in the transcript, so after `/model` or `/effort` they change with the nex
 answer. Folding the tab's prompt list hides them.
 
 **Sidebar width.** Drag the sidebar's right edge to resize it. The width is
-saved with your tabs.
+saved with your tabs, and so are the sizes ⌘= and ⌘- set for each pane.
 
 Click a prompt, in the sidebar or the panel, to scroll back to where you
 asked it; the row flashes. Right-click copies it. Claude's fullscreen

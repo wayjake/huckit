@@ -135,7 +135,7 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
 
     let (clicked, outside) = modal(ctx, WIDTH, |ui| {
         heading(ui, "New tab in…");
-        field(ui, &mut picker.query, "Search folders, or type a path like ~/Work/", completed);
+        field(ui, &mut picker.query, "Search folders, or type a path like Desktop/site", completed);
         picker.refresh();
 
         let mut clicked = None;
@@ -146,7 +146,10 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
                 ui.add_space(8.0);
                 let text = match picker.chosen() {
                     Some(dir) => format!("No folders inside. Enter opens {}", picker.display(&dir)),
-                    None => "No folders match".into(),
+                    None if picker.query.contains('/') => "No folder there".into(),
+                    None => "No folders match. Only recent folders and what's near them are searched: \
+                             type a path like Desktop/ to look anywhere"
+                        .into(),
                 };
                 ui.label(RichText::new(text).color(theme::MUTED));
             }
@@ -167,7 +170,7 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
                 }
             }
         });
-        hint(ui, "↑↓ choose   Tab look inside   ⏎ shell   ⌘⏎ Claude   Esc cancel");
+        hint(ui, "↑↓ choose   Tab look inside the folder   ⏎ shell   ⌘⏎ Claude   Esc cancel");
         clicked
     });
     match (clicked, outside) {
@@ -196,7 +199,22 @@ fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui
     let y = rect.center().y;
     let x = rect.left() + 10.0;
     painter.galley(egui::pos2(x, y - name_galley.size().y / 2.0), name_galley.clone(), name_color);
-    let right = rect.right() - if recent_tag { 60.0 } else { 10.0 };
+    // The selected row says how to look inside it, since that's easy to miss.
+    let mut right = rect.right() - 10.0;
+    if selected {
+        let cap = painter.layout_no_wrap("Tab ›".into(), FontId::proportional(11.0), theme::TEXT);
+        let cap_rect = egui::Rect::from_min_size(
+            egui::pos2(right - cap.size().x - 10.0, y - cap.size().y / 2.0 - 2.0),
+            cap.size() + Vec2::new(10.0, 4.0),
+        );
+        painter.rect_stroke(cap_rect, 4.0, Stroke::new(1.0, theme::MUTED), egui::StrokeKind::Inside);
+        painter.galley(cap_rect.min + Vec2::new(5.0, 2.0), cap, theme::TEXT);
+        right = cap_rect.left() - 8.0;
+    }
+    if recent_tag {
+        painter.text(egui::pos2(right, y), Align2::RIGHT_CENTER, "recent", FontId::proportional(11.0), theme::MUTED);
+        right -= 50.0;
+    }
     let mut job = egui::text::LayoutJob::single_section(
         parent,
         egui::TextFormat::simple(FontId::proportional(12.0), theme::MUTED),
@@ -205,9 +223,6 @@ fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
     let galley = painter.layout_job(job);
     painter.galley(egui::pos2(left, y - galley.size().y / 2.0), galley, theme::MUTED);
-    if recent_tag {
-        painter.text(rect.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, "recent", FontId::proportional(11.0), theme::MUTED);
-    }
     resp
 }
 

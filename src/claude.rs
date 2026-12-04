@@ -50,6 +50,10 @@ pub enum ClaudeLaunch {
     /// if given, is what Claude calls the session (`--name`).
     Fork { parent: Option<String>, name: Option<String> },
     Resume { session: String },
+    /// Claude's own list of past sessions (`--resume` with no ID). ⌃A there
+    /// shows every folder's. The tab learns which one was picked from the
+    /// SessionStart hook.
+    Pick,
 }
 
 impl ClaudeLaunch {
@@ -72,6 +76,7 @@ impl ClaudeLaunch {
                 session.into(),
             ],
             ClaudeLaunch::Resume { session } => vec!["--resume".into(), session.clone()],
+            ClaudeLaunch::Pick => vec!["--resume".into()],
         };
         if let ClaudeLaunch::Fork { name: Some(name), .. } = self {
             args.push("--name".into());
@@ -183,6 +188,12 @@ mod tests {
         assert_eq!(&args[5..7], ["--name", "try it's way"]);
         let line = ClaudeLaunch::Fork { parent: Some("A".into()), name: Some("it's".into()) }.command_line("B");
         assert!(line.contains(r"'--name' 'it'\''s'"), "{line}");
+    }
+
+    #[test]
+    fn pick_resumes_without_an_id() {
+        let args = ClaudeLaunch::Pick.args("ignored");
+        assert_eq!(args[..2], ["--resume", "--settings"]);
     }
 
     #[test]
