@@ -150,7 +150,7 @@ func draw(scale: CGFloat, to url: URL) {
     sparkle(cx: 352, cy: 262, r: 6, color: rgb(0xCEF932, 0.6))
     sparkle(cx: 226, cy: 268, r: 5, color: rgb(0xCEF932, 0.5))
 
-    // Alpha notice, bottom centre.
+    // Beta notice, bottom centre.
     let pill = NSRect(x: W / 2 - 170, y: Y(352) - 15, width: 340, height: 30)
     let pillPath = NSBezierPath(roundedRect: pill, xRadius: 15, yRadius: 15)
     rgb(0xCEF932, 0.12).setFill()
@@ -158,7 +158,7 @@ func draw(scale: CGFloat, to url: URL) {
     lime.setStroke()
     pillPath.lineWidth = 1
     pillPath.stroke()
-    text("ALPHA  ·  expect rough edges  ·  feedback welcome", at: CGPoint(x: W / 2, y: 352),
+    text("BETA  ·  expect some rough edges  ·  feedback welcome", at: CGPoint(x: W / 2, y: 352),
          size: 12, weight: .medium, color: ink, centered: true)
 
     // First-launch note, under the pill.

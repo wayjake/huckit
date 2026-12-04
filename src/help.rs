@@ -111,7 +111,7 @@ pub fn show(ctx: &egui::Context, help: &mut Help, keymap: Keymap) -> Outcome {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("alpha {} · github.com/wayjake/huckit/issues", intro::VERSION))
+                    RichText::new(format!("{} · github.com/wayjake/huckit/issues", intro::version_label()))
                         .small()
                         .color(theme::MUTED),
                 );

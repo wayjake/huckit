@@ -41,8 +41,8 @@ without losing the thread.
 - It stays light. It's native Rust on Metal: about 75 MB for the app, against
   about 200 MB for each `claude` it runs.
 
-> Huckit is alpha software. Expect rough edges, and settings may change between
-> builds. Bug reports and ideas are welcome in
+> Huckit is beta software. Expect some rough edges, and settings may change
+> between builds. Bug reports and ideas are welcome in
 > [Issues](https://github.com/wayjake/huckit/issues).
 
 ## Install

@@ -1,5 +1,5 @@
 //! The first-run intro: three short cards with the basics and a note that
-//! this is an alpha, then a choice of keys for the editor. It opens on first
+//! this is a beta, then a choice of keys for the editor. It opens on first
 //! launch, and again from the footer and from Help. Someone who saw the intro
 //! before the keymap choice existed gets just that card, once.
 
@@ -9,6 +9,17 @@ use crate::state::Keymap;
 use crate::theme;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// "alpha" or "beta", from the version's pre-release part; empty for a release.
+pub fn stage() -> &'static str {
+    let pre = VERSION.split_once('-').map_or("", |(_, pre)| pre);
+    ["alpha", "beta"].into_iter().find(|s| pre.starts_with(s)).unwrap_or("")
+}
+
+/// The version as the footers show it: "beta 0.1.0-beta.1".
+pub fn version_label() -> String {
+    format!("{} {VERSION}", stage()).trim_start().to_string()
+}
 pub const STEPS: usize = 4;
 /// The card that asks which keys the editor should use.
 pub const KEYMAP_STEP: usize = 3;
@@ -53,7 +64,7 @@ const fn plain(text: &'static str) -> Line {
 
 struct Card {
     title: &'static str,
-    /// The alpha notice, shown above the lines on the first card.
+    /// The beta notice, shown above the lines on the first card.
     notice: bool,
     lines: &'static [Line],
 }
@@ -129,13 +140,13 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
 
     ui.horizontal(|ui| {
         ui.label(RichText::new(card.title).font(FontId::proportional(20.0)).strong().color(theme::TEXT));
-        if step == 0 {
+        if step == 0 && !stage().is_empty() {
             egui::Frame::new()
                 .fill(theme::CLAUDE)
                 .corner_radius(4)
                 .inner_margin(Margin::symmetric(6, 1))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("ALPHA").small().strong().color(theme::SIDEBAR_BG));
+                    ui.label(RichText::new(stage().to_uppercase()).small().strong().color(theme::SIDEBAR_BG));
                 });
         }
     });
@@ -162,7 +173,7 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
     }
 
     if card.notice {
-        alpha_notice(ui);
+        stage_notice(ui);
         ui.add_space(4.0);
         ui.label(RichText::new(format!("Version {VERSION}. Bug reports and ideas: {FEEDBACK}")).small().color(theme::MUTED));
     }
@@ -298,8 +309,8 @@ pub fn keycap(ui: &mut egui::Ui, key: &str) {
         });
 }
 
-/// A notice that this is an alpha: what to expect, and where to report it.
-fn alpha_notice(ui: &mut egui::Ui) {
+/// A notice that this is a beta: what to expect, and where to report it.
+fn stage_notice(ui: &mut egui::Ui) {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, theme::CLAUDE))
         .corner_radius(8)
@@ -307,7 +318,7 @@ fn alpha_notice(ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "This is an alpha. Expect rough edges, things that break, and settings that change between builds. \
+                    "This is a beta. Expect some rough edges, and settings that may change between builds. \
                      Use it, and tell us what goes wrong.",
                 )
                 .size(13.5)

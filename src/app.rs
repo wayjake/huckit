@@ -1414,7 +1414,7 @@ impl App {
         self.update_notice(ui);
         let version = ui
             .add(
-                egui::Label::new(egui::RichText::new(format!("alpha {}", intro::VERSION)).small().color(theme::MUTED))
+                egui::Label::new(egui::RichText::new(intro::version_label()).small().color(theme::MUTED))
                     .sense(Sense::click()),
             )
             .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/huckit/issues\nRight-click for updates.");
