@@ -1384,6 +1384,9 @@ impl App {
     }
 
     fn window_focus(&mut self, focused: bool) {
+        if focused && !self.window_focused {
+            self.updater.nudge();
+        }
         self.window_focused = focused;
         self.send_focus(self.active, focused);
         if focused && let Some(tab) = self.active_tab_mut() {
@@ -1833,7 +1836,7 @@ impl App {
                 self.updater.dismissed = None;
                 self.updater.check_now();
             }
-            if ui.checkbox(&mut self.check_updates, "Check automatically").changed() {
+            if ui.checkbox(&mut self.check_updates, "Update automatically").changed() {
                 self.mark_dirty();
             }
         });
@@ -1893,6 +1896,12 @@ impl App {
                 }
                 None => return,
             },
+            Phase::Ready(r) => {
+                let detail = (self.confirm_restart && busy > 0).then(|| {
+                    format!("Claude is working in {busy} tab{}. Restarting stops that turn.", if busy == 1 { "" } else { "s" })
+                });
+                (Some(r.clone()), format!("Huckit {} installs when you quit", r.version), detail)
+            }
             Phase::Idle | Phase::Checking => return,
         };
 
@@ -1902,15 +1911,23 @@ impl App {
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if matches!(phase, Phase::Downloading(_)) {
+                let title = egui::Label::new(egui::RichText::new(title).size(12.0 * self.sidebar_zoom).color(theme::TEXT)).wrap();
+                if matches!(phase, Phase::Downloading(_)) {
+                    ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(11.0));
-                    }
-                    ui.label(egui::RichText::new(title).size(12.0 * self.sidebar_zoom).color(theme::TEXT));
-                });
+                        ui.add(title);
+                    });
+                } else {
+                    // Its own line, so a long title wraps.
+                    ui.add(title);
+                }
                 if let Some(detail) = detail {
                     let color = if matches!(phase, Phase::Failed { .. }) { theme::NEEDS_INPUT } else { theme::BUSY };
                     ui.label(egui::RichText::new(detail).size(11.0 * self.sidebar_zoom).color(color));
+                }
+                // A download in progress needs nothing from you.
+                if matches!(phase, Phase::Downloading(_)) {
+                    return;
                 }
                 let Some(release) = release else {
                     ui.horizontal(|ui| {
@@ -1926,6 +1943,21 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     match &phase {
+                        Phase::Ready(_) => {
+                            let label = if self.confirm_restart && busy > 0 { "Restart anyway" } else { "Restart now" };
+                            let button = egui::Button::new(egui::RichText::new(label).color(theme::SIDEBAR_BG)).small().fill(theme::CLAUDE);
+                            let resp = ui.add(button).on_hover_text("Restart into the new version now. Your tabs and Claude sessions come back.");
+                            if resp.clicked() {
+                                if busy > 0 && !self.confirm_restart {
+                                    self.confirm_restart = true;
+                                } else {
+                                    self.confirm_restart = false;
+                                    if self.updater.restart_now() {
+                                        self.restarting = true;
+                                    }
+                                }
+                            }
+                        }
                         Phase::Available(_) => match update::installable_bundle() {
                             Ok(_) => {
                                 let label = if self.confirm_restart && busy > 0 { "Restart anyway" } else { "Update and restart" };
@@ -1955,7 +1987,7 @@ impl App {
                     if ui.small_button("What's new").clicked() {
                         open_url(&release.page);
                     }
-                    if ui.small_button("Later").clicked() {
+                    if !matches!(phase, Phase::Ready(_)) && ui.small_button("Later").clicked() {
                         self.confirm_restart = false;
                         self.updater.dismissed = Some(release.version.clone());
                         self.updater.phase = Phase::Available(release.clone());
@@ -2679,6 +2711,8 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.poll();
         self.save();
+        // A downloaded update goes in now, for the next launch.
+        self.updater.on_quit();
         for tab in &self.tabs {
             claude::clear_hook_state(&self.hooks_dir, &tab.uuid);
         }

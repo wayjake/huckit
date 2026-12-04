@@ -187,8 +187,10 @@ fn basics(ui: &mut egui::Ui) {
     section(ui, "Updates");
     para(
         ui,
-        "When a new release is out, the sidebar's footer offers it. Nothing downloads until you click \
-         Update and restart. Turn automatic checks off in Preferences.",
+        "Huckit checks for a new release every hour, downloads it in the background, and installs it when you \
+         quit, so the next launch is the new version. The sidebar's footer says when one is waiting, with \
+         Restart now if you'd rather not wait. It never restarts by itself. Turn this off in Preferences, and \
+         new releases are offered instead.",
     );
 }
 

@@ -97,7 +97,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘K | Clear scrollback |
 | ⌘-click | Open the link under the pointer (hold ⌘ to see it underlined) |
 | ⌘= / ⌘- / ⌘0 | Bigger, smaller, normal size for the pane under the pointer: the terminal's font, the sidebar, or the ⌘P panel. Each keeps its own size |
-| ⌘, | Preferences: the editor's keys, and update checks |
+| ⌘, | Preferences: the editor's keys, and automatic updates |
 | ⌘/ | Help: how Huckit works, and every key. The **?** at the top right opens it too |
 
 Links are found two ways: links a program marks up (OSC 8, which Claude Code
@@ -273,16 +273,20 @@ shows it differently from how it's stored (a large paste, for example).
 `~/Library/Application Support/Huckit/state.json`. Tabs that were running
 Claude come back with `claude --resume <id>`.
 
-**Updates.** A few seconds after launch, and every six hours after that, the
-installed app asks GitHub whether a newer release exists. If one does, the
-sidebar footer offers it. Nothing is downloaded until you click **Update and
-restart**. The app then downloads the release's disk image, checks it against
-the SHA-256 that GitHub publishes for it, quits, swaps in the new app, and
-reopens it with your tabs. If Claude is mid-turn in any tab, it asks you to
-click again first. Right-click the version label in the footer to check now,
-or to turn automatic checks off. An app that isn't in a folder you can write
-to (still on the disk image, or never moved out of Downloads) gets a download
-link instead. Builds run with `cargo run` don't check on their own.
+**Updates.** A few seconds after launch, then every hour, and when you come
+back to the window after 15 minutes or more, the installed app asks GitHub
+whether a newer release exists. If one does, it downloads the release's disk
+image in the background, checks it against the SHA-256 that GitHub publishes
+for it, and copies the new app next to the old one. When you next quit, a
+helper swaps it in, so the next launch is the new version. Huckit never
+restarts by itself, since that would stop whatever Claude is doing; the
+sidebar footer says an update is waiting and offers **Restart now**, which
+reopens the app with your tabs (it asks again if Claude is mid-turn). Turn
+**Update automatically** off in Preferences, or by right-clicking the version
+label, and new releases are only offered, with **Update and restart**.
+Right-click the version label to check now. An app that isn't in a folder you
+can write to (still on the disk image, or never moved out of Downloads) gets a
+download link instead. Builds run with `cargo run` don't check on their own.
 
 ## Stack
 
