@@ -50,6 +50,9 @@ pub enum ClaudeLaunch {
     /// if given, is what Claude calls the session (`--name`).
     Fork { parent: Option<String>, name: Option<String> },
     Resume { session: String },
+    /// A new session in a new git worktree (`--worktree`), which Claude
+    /// makes under `.claude/worktrees/`. With no name, Claude picks one.
+    Worktree { name: Option<String> },
     /// Claude's own list of past sessions (`--resume` with no ID). ⌃A there
     /// shows every folder's. The tab learns which one was picked from the
     /// SessionStart hook.
@@ -61,7 +64,7 @@ impl ClaudeLaunch {
     /// will run under.
     pub fn args(&self, session: &str) -> Vec<String> {
         let mut args: Vec<String> = match self {
-            ClaudeLaunch::New => vec!["--session-id".into(), session.into()],
+            ClaudeLaunch::New | ClaudeLaunch::Worktree { .. } => vec!["--session-id".into(), session.into()],
             ClaudeLaunch::Fork { parent: Some(parent), .. } => vec![
                 "--resume".into(),
                 parent.clone(),
@@ -84,6 +87,11 @@ impl ClaudeLaunch {
         }
         args.push("--settings".into());
         args.push(hook_settings());
+        // Last, since its name is optional and would take the next argument.
+        if let ClaudeLaunch::Worktree { name } = self {
+            args.push("--worktree".into());
+            args.extend(name.clone());
+        }
         args
     }
 
@@ -124,6 +132,9 @@ pub struct HookState {
     pub session_id: Option<String>,
     pub transcript: Option<PathBuf>,
     pub message: Option<String>,
+    /// Claude's own working folder. It differs from the shell's after
+    /// `claude --worktree`, which moves Claude into the new worktree.
+    pub cwd: Option<PathBuf>,
     pub changed_at: SystemTime,
 }
 
@@ -149,6 +160,7 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         session_id: text("session_id"),
         transcript: text("transcript_path").map(PathBuf::from),
         message: text("message"),
+        cwd: text("cwd").map(PathBuf::from),
         changed_at,
     })
 }
@@ -188,6 +200,15 @@ mod tests {
         assert_eq!(&args[5..7], ["--name", "try it's way"]);
         let line = ClaudeLaunch::Fork { parent: Some("A".into()), name: Some("it's".into()) }.command_line("B");
         assert!(line.contains(r"'--name' 'it'\''s'"), "{line}");
+    }
+
+    #[test]
+    fn worktree_flag_comes_last() {
+        let args = ClaudeLaunch::Worktree { name: Some("fix-it".into()) }.args("B");
+        assert_eq!(&args[..2], ["--session-id", "B"]);
+        assert_eq!(args[args.len() - 2..], ["--worktree", "fix-it"]);
+        let args = ClaudeLaunch::Worktree { name: None }.args("B");
+        assert_eq!(args.last().unwrap(), "--worktree");
     }
 
     #[test]

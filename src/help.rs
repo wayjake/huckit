@@ -157,6 +157,13 @@ fn basics(ui: &mut egui::Ui) {
         "Right-click a tab to rename it. Drag the sidebar's right edge to make it wider. ⌘= and ⌘- with the \
          pointer over the sidebar make its text bigger or smaller, apart from the terminal's.",
     );
+    section(ui, "Worktrees");
+    para(
+        ui,
+        "A git worktree shows under the repo it belongs to, with the tabs working in it under it, Claude's \
+         included. Right-click a worktree to open a tab there or to remove it. Removing asks first, and keeps \
+         a branch whose commits aren't merged.",
+    );
     section(ui, "What the sidebar icons mean");
     let spinner = "⠋";
     keys(
@@ -191,6 +198,7 @@ fn claude(ui: &mut egui::Ui) {
         &[
             ("⌘E", "Start Claude in this tab's folder."),
             ("⌘R", "Resume a past session of this folder, from Claude's list. ⌃A there shows every folder's."),
+            ("⌘⇧E", "Start Claude in a new git worktree of this repo, after naming it."),
             ("⌘D", "Fork this session into a new tab, after naming it. The new tab has the whole conversation; the original carries on untouched."),
             ("⌘P", "Show or hide the panel of everything you've asked this session, with times."),
             ("⇧Enter", "A new line in your prompt, without sending it."),
@@ -353,6 +361,7 @@ fn all_keys(ui: &mut egui::Ui) {
             ("⌘N", "New tab in a folder you pick. ⌘Enter starts Claude there."),
             ("⌘E", "New Claude session in this tab's folder."),
             ("⌘R", "Resume a past Claude session of this folder."),
+            ("⌘⇧E", "New Claude session in a new git worktree, after naming it."),
             ("⌘O", "Edit files in this tab's folder."),
             ("⌘D", "Fork the Claude session into a new tab."),
             ("⌘P", "Show or hide what you asked this Claude session."),

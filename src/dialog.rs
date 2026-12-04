@@ -1,5 +1,6 @@
 //! Small windows that ask something before a tab opens: which folder a new
-//! tab goes in (⌘N), and what to call a fork (⌘D). Also renaming a tab.
+//! tab goes in (⌘N), what to call a fork (⌘D) or a worktree (⌘⇧E). Also
+//! renaming a tab, and confirming a worktree's removal.
 //!
 //! While one is open the terminal gets no keys. Enter, Esc, the arrows and
 //! Tab are taken here before the text field sees them, so a single-line
@@ -247,6 +248,58 @@ pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, act
                 let cancel = ui.button("Cancel").clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("⏎ {}   Esc cancel", action.to_lowercase())).small().color(theme::MUTED));
+                });
+                (ok, cancel)
+            })
+            .inner
+        })
+        .inner
+    });
+    if ok {
+        Outcome::Done(())
+    } else if cancel || outside {
+        Outcome::Cancel
+    } else {
+        Outcome::Open
+    }
+}
+
+/// Ask before doing something that can't be undone. `lines` say what it
+/// does; `check`, if given, labels a checkbox for `checked`. Enter confirms,
+/// unless `click_only`, for when confirming loses work.
+pub fn confirm(
+    ctx: &egui::Context,
+    title: &str,
+    lines: &[String],
+    check: Option<&str>,
+    checked: &mut bool,
+    action: &str,
+    click_only: bool,
+) -> Outcome<()> {
+    let keys = take_keys(ctx);
+    if keys.escape {
+        return Outcome::Cancel;
+    }
+    if (keys.enter || keys.cmd_enter) && !click_only {
+        return Outcome::Done(());
+    }
+    let ((ok, cancel), outside) = modal(ctx, WIDTH, |ui| {
+        heading(ui, title);
+        for line in lines {
+            ui.label(RichText::new(line).size(13.0).color(theme::TEXT));
+        }
+        if let Some(check) = check {
+            ui.add_space(8.0);
+            ui.checkbox(checked, RichText::new(check).size(13.0).color(theme::TEXT));
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::SIDEBAR_BG)).fill(theme::NEEDS_INPUT)).clicked();
+                let cancel = ui.button("Cancel").clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let keys = if click_only { "Esc cancel".to_string() } else { format!("⏎ {}   Esc cancel", action.to_lowercase()) };
+                    ui.label(RichText::new(keys).small().color(theme::MUTED));
                 });
                 (ok, cancel)
             })

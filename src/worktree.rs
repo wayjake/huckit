@@ -1,0 +1,268 @@
+//! Git worktrees: which repo a worktree belongs to, the worktrees a repo
+//! has, and removing one.
+//!
+//! Everything but removal reads git's own files instead of running git, since
+//! the sidebar asks often. A linked worktree's `.git` is a file,
+//! `gitdir: <repo>/.git/worktrees/<id>`, and that folder holds `gitdir` (the
+//! path back to the worktree's `.git`), `HEAD`, and `locked` while it's locked.
+//!
+//! Claude locks the worktrees it makes, with the reason
+//! `claude session <name> (pid <pid> start …)`, and doesn't always unlock
+//! them when it's stopped. Such a lock is ours to lift once that Claude is
+//! gone, or is one Huckit is about to close.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worktree {
+    /// The worktree's own folder.
+    pub path: PathBuf,
+    /// The branch checked out there, or None when HEAD is detached.
+    pub branch: Option<String>,
+    /// Why it's locked (`git worktree lock`), if it is. Empty when no reason
+    /// was given.
+    pub lock: Option<String>,
+}
+
+/// Who holds a worktree's lock.
+#[derive(Debug, PartialEq)]
+pub enum Lock {
+    None,
+    /// A Claude session that has exited, or `pid` that's running.
+    Claude { pid: Option<i32> },
+    /// Someone else, with this reason.
+    Other(String),
+}
+
+impl Worktree {
+    pub fn name(&self) -> String {
+        crate::state::folder_name(&self.path)
+    }
+
+    pub fn lock(&self) -> Lock {
+        let Some(reason) = &self.lock else { return Lock::None };
+        let Some(rest) = reason.strip_prefix("claude session ") else { return Lock::Other(reason.clone()) };
+        let pid = rest.split_once("(pid ").and_then(|(_, p)| p.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        Lock::Claude { pid: pid.filter(|&p| alive(p)) }
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // Signal 0 checks the process exists without touching it.
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// The main repo a linked worktree at `root` belongs to, or None if `root`
+/// isn't a linked worktree (a plain repo has a `.git` folder, not a file).
+pub fn main_repo(root: &Path) -> Option<PathBuf> {
+    let gitdir = linked_gitdir(root)?;
+    // `commondir` points from .git/worktrees/<id> to the shared .git.
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) => gitdir.join(rel.trim()),
+        Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
+    };
+    let common: PathBuf = normalize(&common);
+    if common.file_name()? != ".git" {
+        // A bare repo has no main folder to group under.
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
+/// The linked worktrees of the repo at `repo`, by name. Ones whose folder is
+/// gone (git calls them prunable) are left out.
+pub fn list(repo: &Path) -> Vec<Worktree> {
+    let Ok(entries) = std::fs::read_dir(repo.join(".git/worktrees")) else { return Vec::new() };
+    let mut out: Vec<Worktree> = entries
+        .flatten()
+        .filter_map(|e| {
+            let admin = e.path();
+            let dot_git = PathBuf::from(std::fs::read_to_string(admin.join("gitdir")).ok()?.trim());
+            let path = dot_git.parent()?.to_path_buf();
+            if !path.is_dir() {
+                return None;
+            }
+            let head = std::fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+            let branch = head.trim().strip_prefix("ref: refs/heads/").map(str::to_string);
+            let lock = std::fs::read_to_string(admin.join("locked")).ok().map(|r| r.trim().to_string());
+            Some(Worktree { path, branch, lock })
+        })
+        .collect();
+    out.sort_by_key(|w| w.name().to_lowercase());
+    out
+}
+
+/// Whether the worktree has changes git would lose on removal: edits,
+/// staged changes or untracked files. An error counts as changes, to be safe.
+pub fn has_changes(path: &Path) -> bool {
+    match Command::new("git").arg("-C").arg(path).args(["status", "--porcelain"]).output() {
+        Ok(out) if out.status.success() => !out.stdout.is_empty(),
+        _ => true,
+    }
+}
+
+/// `git worktree remove`, forced when `force` (to drop uncommitted changes),
+/// then `git branch -d` for `branch` if given. That only deletes a branch
+/// whose commits are merged somewhere, so nothing committed is lost. Returns
+/// a line saying what happened. `closing_claude` says the Claude working in
+/// it is about to be closed, so its lock can go.
+pub fn remove(repo: &Path, wt: &Worktree, force: bool, branch: bool, closing_claude: bool) -> Result<String, String> {
+    match wt.lock() {
+        Lock::None => {}
+        Lock::Claude { pid: Some(pid) } if !closing_claude => {
+            return Err(format!("Claude is still working in it, outside Huckit (pid {pid})"));
+        }
+        Lock::Claude { .. } => run(Command::new("git").arg("-C").arg(repo).args(["worktree", "unlock"]).arg(&wt.path))?,
+        Lock::Other(reason) if reason.is_empty() => return Err("it's locked (git worktree lock)".into()),
+        Lock::Other(reason) => return Err(format!("it's locked: {reason}")),
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["worktree", "remove"]);
+    if force {
+        cmd.arg("--force");
+    }
+    run(cmd.arg(&wt.path))?;
+    let name = wt.name();
+    let Some(b) = wt.branch.as_deref().filter(|_| branch) else {
+        return Ok(format!("Removed worktree “{name}”"));
+    };
+    let mut cmd = Command::new("git");
+    match run(cmd.arg("-C").arg(repo).args(["branch", "-d", b])) {
+        Ok(()) => Ok(format!("Removed worktree “{name}” and branch {b}")),
+        Err(_) => Ok(format!("Removed worktree “{name}”. Kept branch {b}: it has commits that aren't merged")),
+    }
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = err.lines().map(|l| l.trim_start_matches("fatal: ").trim()).find(|l| !l.is_empty());
+    Err(line.unwrap_or("git failed").to_string())
+}
+
+/// The `.git/worktrees/<id>` folder a linked worktree's `.git` file names.
+fn linked_gitdir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let rel = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    Some(normalize(&root.join(rel)))
+}
+
+/// Resolves `..` and `.` without touching the disk.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A name for `claude --worktree`: the words joined with `-`, keeping only
+/// what's safe in a folder and branch name.
+pub fn clean_name(name: &str) -> String {
+    let joined = name.split_whitespace().collect::<Vec<_>>().join("-");
+    joined.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect::<String>().trim_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A repo with a worktree next to it and one inside `.claude/worktrees`.
+    fn repo() -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("huckit-wt-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&repo, &["worktree", "add", "-q", "../repo-feat", "-b", "feat"]);
+        git(&repo, &["worktree", "add", "-q", ".claude/worktrees/x", "-b", "worktree-x"]);
+        (base, repo)
+    }
+
+    #[test]
+    fn finds_main_repo_and_lists_worktrees() {
+        let (base, repo) = repo();
+        let repo = repo.canonicalize().unwrap();
+        assert_eq!(main_repo(&repo), None);
+        let feat = repo.parent().unwrap().join("repo-feat");
+        assert_eq!(main_repo(&feat), Some(repo.clone()));
+        assert_eq!(main_repo(&repo.join(".claude/worktrees/x")), Some(repo.clone()));
+
+        let all = list(&repo);
+        let names: Vec<String> = all.iter().map(Worktree::name).collect();
+        assert_eq!(names, ["repo-feat", "x"]);
+        assert_eq!(all[0].branch.as_deref(), Some("feat"));
+        assert_eq!(all[0].lock(), Lock::None);
+        assert!(!has_changes(&feat));
+        std::fs::write(feat.join("new.txt"), "x").unwrap();
+        assert!(has_changes(&feat));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn removes_and_keeps_unmerged_branches() {
+        let (base, repo) = repo();
+        let repo = repo.canonicalize().unwrap();
+        let feat = repo.parent().unwrap().join("repo-feat");
+        // Dirty: plain removal refuses, forced removal works.
+        std::fs::write(feat.join("new.txt"), "x").unwrap();
+        let wt = list(&repo).remove(0);
+        assert!(remove(&repo, &wt, false, true, false).is_err());
+        assert!(remove(&repo, &wt, true, true, false).unwrap().contains("and branch feat"));
+        assert!(!feat.exists());
+
+        // A commit only on its branch keeps the branch.
+        let x = repo.join(".claude/worktrees/x");
+        git(&x, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "wip"]);
+        // Claude's lock, from a Claude that's gone, is lifted.
+        git(&repo, &["worktree", "lock", "--reason", "claude session x (pid 999999 start Fri Dec  4 20:33:58 2026)", ".claude/worktrees/x"]);
+        let wt = list(&repo).remove(0);
+        assert_eq!(wt.lock(), Lock::Claude { pid: None });
+        assert!(remove(&repo, &wt, false, true, false).unwrap().contains("Kept branch worktree-x"));
+        assert!(list(&repo).is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn other_locks_and_live_claudes_stop_removal() {
+        let (base, repo) = repo();
+        let repo = repo.canonicalize().unwrap();
+        git(&repo, &["worktree", "lock", "--reason", "on a usb stick", "../repo-feat"]);
+        let pid = std::process::id();
+        git(&repo, &["worktree", "lock", "--reason", &format!("claude session x (pid {pid} start now)"), ".claude/worktrees/x"]);
+        let all = list(&repo);
+        assert_eq!(all[0].lock(), Lock::Other("on a usb stick".into()));
+        assert_eq!(all[1].lock(), Lock::Claude { pid: Some(pid as i32) });
+        assert!(remove(&repo, &all[0], true, false, true).unwrap_err().contains("usb stick"));
+        assert!(remove(&repo, &all[1], true, false, false).unwrap_err().contains("still working"));
+        // Unless that Claude is in a tab being closed.
+        assert!(remove(&repo, &all[1], true, false, true).is_ok());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  fix login  bug "), "fix-login-bug");
+        assert_eq!(clean_name("a/b:c"), "abc");
+        assert_eq!(clean_name("..."), "");
+    }
+}

@@ -84,6 +84,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘T | New shell in the current tab's folder |
 | ⌘N | New shell in a folder you pick: recent folders first, then `~`. Type to search, or type a path such as `Desktop/site` (Tab looks inside the selected folder). ⌘Enter starts Claude there instead |
 | ⌘E | New Claude session in the current tab's folder |
+| ⌘⇧E | New Claude session in a new git worktree of this repo, after asking what to call it (`claude --worktree`) |
 | ⌘R | Resume a past Claude session of the current tab's folder, from Claude's own list (⌃A there shows every folder's). Right-clicking a folder in the sidebar offers it too |
 | ⌘O | Edit files in the current tab's folder (see [Editor](#editor)) |
 | ⌘D | Fork the current Claude session into a new tab, after asking what to call it |
@@ -234,6 +235,18 @@ effort level, such as `Opus 5.5` and `high effort`. They come from Claude's late
 reply in the transcript, so after `/model` or `/effort` they change with the next
 answer. Folding the tab's prompt list hides them.
 
+**Worktrees.** A git worktree is listed under the repo it belongs to, with
+the tabs working in it under it. That includes a Claude started with
+`claude --worktree` (or ⌘⇧E), which moves into the worktree while its shell
+stays in the repo; Huckit follows the folder Claude's hooks report. Worktrees
+with no tabs are listed too, dimmed. Right-click one to open a shell or Claude
+there, or to remove it: that runs `git worktree remove`, closes its tabs, and
+deletes its branch with `git branch -d`, which keeps a branch whose commits
+aren't merged. It asks first, and says if there are uncommitted changes to
+lose. Claude locks the worktrees it makes and doesn't always unlock them;
+Huckit lifts that lock once the Claude holding it is gone or is being closed.
+A repo without worktrees looks as it always did.
+
 **Sidebar width.** Drag the sidebar's right edge to resize it. The width is
 saved with your tabs, and so are the sizes ⌘= and ⌘- set for each pane.
 
@@ -277,6 +290,7 @@ about 200 MB for each `claude` process it runs.
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs, the editor keymap, and folder grouping |
+| `src/worktree.rs` | Git worktrees: which repo one belongs to, a repo's list, and removing one |
 | `src/picker.rs` | The ⌘N folder list: recent folders, `~`, search and paths |
 | `src/dialog.rs` | The ⌘N folder picker and the fork/rename name dialog |
 | `src/intro.rs` | The first-run intro, ending with the choice of editor keys |

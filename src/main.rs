@@ -17,6 +17,7 @@ mod snapshot;
 mod state;
 mod theme;
 mod update;
+mod worktree;
 
 use std::path::PathBuf;
 

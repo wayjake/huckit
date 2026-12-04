@@ -132,7 +132,7 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
                     });
                 }
             }
-            "click" | "wheel" => {
+            "click" | "rclick" | "wheel" => {
                 let nums: Vec<f32> = rest.split_whitespace().filter_map(|n| n.parse().ok()).collect();
                 let (Some(&x), Some(&y)) = (nums.first(), nums.get(1)) else { continue };
                 let pos = eframe::egui::pos2(x, y);
@@ -146,10 +146,11 @@ pub fn take_injected() -> Vec<eframe::egui::Event> {
                         modifiers: Modifiers::NONE,
                     });
                 } else {
+                    let button = if cmd == "rclick" { eframe::egui::PointerButton::Secondary } else { eframe::egui::PointerButton::Primary };
                     for pressed in [true, false] {
                         events.push(Event::PointerButton {
                             pos,
-                            button: eframe::egui::PointerButton::Primary,
+                            button,
                             pressed,
                             modifiers: held_modifiers().unwrap_or_default(),
                         });
