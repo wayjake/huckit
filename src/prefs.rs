@@ -60,9 +60,17 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool) -> Outcome
 
             heading(ui, "Updates");
             let mut on = check_updates;
-            if ui.checkbox(&mut on, "Check GitHub for new releases").changed() {
+            if ui.checkbox(&mut on, "Update automatically").changed() {
                 outcome = Outcome::CheckUpdates(on);
             }
+            ui.label(
+                RichText::new(
+                    "Checks GitHub every hour, downloads a new release in the background, and installs it when \
+                     you quit. Off, the sidebar offers new releases and waits for you.",
+                )
+                .small()
+                .color(theme::MUTED),
+            );
             ui.add_space(4.0);
             if ui.button("Check now").clicked() {
                 outcome = Outcome::CheckNow;

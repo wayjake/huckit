@@ -1,4 +1,5 @@
-//! Updates from GitHub releases, installed only when the user says so.
+//! Updates from GitHub releases, downloaded in the background and installed
+//! when Huckit quits.
 //!
 //! A background check reads the repo's tags, picks the newest version above
 //! this build (pre-releases included, since every build so far is one), and
@@ -6,9 +7,14 @@
 //! list can lag far behind (alpha.2 was missing from it an hour after it was
 //! published), while the tags and the lookup by tag are current. Installing downloads its disk image, checks it against the
 //! SHA-256 GitHub reports, and copies the app next to the running one. A
-//! small helper script then waits for Huckit to quit, swaps the bundles and
-//! opens the new one. Quitting saves the tabs, so they come back after the
-//! restart.
+//! small helper script then waits for Huckit to quit and swaps the bundles.
+//!
+//! With automatic updates on (the default), a release found is downloaded
+//! and checked straight away, and the swap happens whenever you next quit, so
+//! the next launch is the new version. "Restart now" does it at once and
+//! reopens the app; so does "Update and restart" with automatic updates off.
+//! Quitting saves the tabs, so they come back either way. Huckit never
+//! restarts by itself, since that would stop whatever Claude is doing.
 //!
 //! Everything goes through tools macOS ships (`curl`, `shasum`, `hdiutil`,
 //! `ditto`, `codesign`), so there is no HTTP or TLS crate to carry. `curl`
@@ -34,7 +40,10 @@ pub const URL_ENV: &str = "HUCKIT_UPDATE_URL";
 const KEEP_ENV: [&str; 4] = ["HUCKIT_DATA_DIR", URL_ENV, "DISABLE_AUTO_UPDATE", crate::BACKGROUND_ENV];
 
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(8);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Each check asks GitHub twice; anonymous calls are limited to 60 an hour.
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Coming back to the window checks again if the last check is this old.
+const RECHECK_ON_FOCUS: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -52,6 +61,8 @@ pub enum Phase {
     Checking,
     Available(Release),
     Downloading(Release),
+    /// Downloaded and checked, waiting next to the app for Huckit to quit.
+    Ready(Release),
     Failed { release: Option<Release>, message: String },
 }
 
@@ -64,6 +75,8 @@ pub enum Event {
 
 enum Msg {
     Checked(Result<Option<Release>, String>),
+    /// A background download finished: where the new app is staged.
+    Staged(Release, Result<PathBuf, String>),
     Installed(Result<(), String>),
 }
 
@@ -74,7 +87,12 @@ pub struct Updater {
     pub dismissed: Option<String>,
     rx: Option<Receiver<Msg>>,
     next_check: Instant,
+    last_check: Option<Instant>,
     manual: bool,
+    /// The new app, downloaded and checked, waiting to be swapped in.
+    staged: Option<PathBuf>,
+    /// The helper that swaps it in is running; it waits for us to exit.
+    swapping: bool,
 }
 
 impl Updater {
@@ -101,7 +119,17 @@ impl Updater {
             dismissed: None,
             rx: None,
             next_check: Instant::now() + FIRST_CHECK_AFTER,
+            last_check: None,
             manual: false,
+            staged: None,
+            swapping: false,
+        }
+    }
+
+    /// The window came back to the front: check soon, if it's been a while.
+    pub fn nudge(&mut self) {
+        if self.last_check.is_some_and(|t| t.elapsed() >= RECHECK_ON_FOCUS) {
+            self.next_check = self.next_check.min(Instant::now());
         }
     }
 
@@ -117,6 +145,13 @@ impl Updater {
         if let Some(msg) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.rx = None;
             match msg {
+                // Already waiting to install this one.
+                Msg::Checked(Ok(Some(release))) if matches!(&self.phase, Phase::Ready(r) if *r == release) => {}
+                // Fetch it now, so it's ready to install on quit.
+                Msg::Checked(Ok(Some(release))) if auto && installable_bundle().is_ok() => {
+                    self.start_download(release);
+                    return events;
+                }
                 Msg::Checked(Ok(Some(release))) => self.phase = Phase::Available(release),
                 Msg::Checked(Ok(None)) => {
                     self.phase = Phase::Idle;
@@ -126,14 +161,28 @@ impl Updater {
                 }
                 Msg::Checked(Err(message)) => {
                     // A check that failed (offline, say) leaves an offer up.
-                    if !matches!(self.phase, Phase::Available(_)) {
+                    if !matches!(self.phase, Phase::Available(_) | Phase::Ready(_)) {
                         self.phase = Phase::Idle;
                     }
                     if self.manual {
                         events.push(Event::Toast(format!("Couldn't check for updates: {message}")));
                     }
                 }
-                Msg::Installed(Ok(())) => events.push(Event::Restart),
+                Msg::Staged(release, Ok(staged)) => {
+                    self.staged = Some(staged);
+                    self.phase = Phase::Ready(release);
+                }
+                // A background download that failed falls back to the offer,
+                // whose button tries again. Only a check asked for says why.
+                Msg::Staged(release, Err(message)) if !self.manual => {
+                    eprintln!("huckit: update download failed: {message}");
+                    self.phase = Phase::Available(release);
+                }
+                Msg::Staged(release, Err(message)) => self.phase = Phase::Failed { release: Some(release), message },
+                Msg::Installed(Ok(())) => {
+                    self.swapping = true;
+                    events.push(Event::Restart);
+                }
                 Msg::Installed(Err(message)) => {
                     let release = match &self.phase {
                         Phase::Downloading(r) => Some(r.clone()),
@@ -144,7 +193,7 @@ impl Updater {
             }
             self.manual = false;
         }
-        let idle = matches!(self.phase, Phase::Idle | Phase::Available(_));
+        let idle = matches!(self.phase, Phase::Idle | Phase::Available(_) | Phase::Ready(_));
         if auto && idle && self.rx.is_none() && Instant::now() >= self.next_check {
             self.start_check(false);
         }
@@ -159,9 +208,10 @@ impl Updater {
 
     fn start_check(&mut self, manual: bool) {
         self.next_check = Instant::now() + CHECK_EVERY;
+        self.last_check = Some(Instant::now());
         self.manual = manual;
         // A background check keeps showing an offer that's already up.
-        if manual || !matches!(self.phase, Phase::Available(_)) {
+        if manual || !matches!(self.phase, Phase::Available(_) | Phase::Ready(_)) {
             self.phase = Phase::Checking;
         }
         let (tx, rx) = channel();
@@ -169,6 +219,52 @@ impl Updater {
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Checked(check()));
         });
+    }
+
+    /// Downloads and checks `release` in the background, to install on quit.
+    fn start_download(&mut self, release: Release) {
+        let Ok(bundle) = installable_bundle() else {
+            self.phase = Phase::Available(release);
+            return;
+        };
+        self.staged = None;
+        self.phase = Phase::Downloading(release.clone());
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let staged = stage(&release, &bundle);
+            let _ = tx.send(Msg::Staged(release, staged));
+        });
+    }
+
+    /// "Restart now": swap the downloaded app in as soon as we quit, and
+    /// open it. Returns false if there's nothing to install.
+    pub fn restart_now(&mut self) -> bool {
+        let (Some(staged), Ok(bundle)) = (self.staged.clone(), installable_bundle()) else { return false };
+        match spawn_swap(&bundle, &staged, true) {
+            Ok(()) => {
+                self.swapping = true;
+                true
+            }
+            Err(message) => {
+                let release = match &self.phase {
+                    Phase::Ready(r) => Some(r.clone()),
+                    _ => None,
+                };
+                self.phase = Phase::Failed { release, message };
+                false
+            }
+        }
+    }
+
+    /// Huckit is quitting: swap in a downloaded update, without reopening.
+    pub fn on_quit(&mut self) {
+        if self.swapping || !matches!(self.phase, Phase::Ready(_)) {
+            return;
+        }
+        if let (Some(staged), Ok(bundle)) = (self.staged.clone(), installable_bundle()) {
+            self.swapping = spawn_swap(&bundle, &staged, false).is_ok();
+        }
     }
 
     pub fn install(&mut self, release: Release) {
@@ -184,7 +280,7 @@ impl Updater {
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let result = stage(&release, &bundle).and_then(|staged| {
-                spawn_swap(&bundle, &staged).inspect_err(|_| {
+                spawn_swap(&bundle, &staged, true).inspect_err(|_| {
                     let _ = std::fs::remove_dir_all(&staged);
                 })
             });
@@ -446,11 +542,11 @@ fn verify_staged(staged: &Path, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Waits for this process to exit, swaps the staged app in, and opens it.
-/// Whatever fails, the old app is put back and opened, and the error is left
-/// in the report file for it to show.
+/// Waits for this process to exit, swaps the staged app in, and opens it if
+/// `reopen` is 1. Whatever fails, the old app is put back (and opened), and
+/// the error is left in the report file for it to show.
 const SWAP_SCRIPT: &str = r#"
-pid=$1 app=$2 staged=$3 report=$4; shift 4
+pid=$1 app=$2 staged=$3 report=$4 reopen=$5; shift 5
 old="$app.old-$$"
 i=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -468,14 +564,15 @@ else
   printf '%s\n' "$err" > "$report"
 fi
 touch "$app"
-exec open "$@" "$app"
+[ "$reopen" = 1 ] && exec open "$@" "$app"
+exit 0
 "#;
 
 fn report_path() -> PathBuf {
     crate::state::data_dir().join("update-failed.txt")
 }
 
-fn spawn_swap(bundle: &Path, staged: &Path) -> Result<(), String> {
+fn spawn_swap(bundle: &Path, staged: &Path, reopen: bool) -> Result<(), String> {
     let mut env_args = Vec::new();
     // A test copy in the background reopens there too.
     if std::env::var_os(crate::BACKGROUND_ENV).is_some() {
@@ -495,6 +592,7 @@ fn spawn_swap(bundle: &Path, staged: &Path) -> Result<(), String> {
         .arg(bundle)
         .arg(staged)
         .arg(report_path())
+        .arg(if reopen { "1" } else { "0" })
         .args(env_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
