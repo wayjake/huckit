@@ -28,6 +28,27 @@ pub struct Saved {
     /// picker lists them.
     #[serde(default)]
     pub recent_folders: Vec<PathBuf>,
+    /// The editor's keys. None until you've been asked, in the intro.
+    #[serde(default)]
+    pub keymap: Option<Keymap>,
+}
+
+/// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Keymap {
+    #[default]
+    Standard,
+    Vim,
+}
+
+impl Keymap {
+    pub fn label(self) -> &'static str {
+        match self {
+            Keymap::Standard => "Standard",
+            Keymap::Vim => "Vim",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -139,6 +160,29 @@ fn state_file() -> PathBuf {
     data_dir().join("state.json")
 }
 
+/// The editor's keymap, read on its own so the editor (a separate process)
+/// doesn't need the rest of the state. Also returns the file's modification
+/// time, so the editor can tell when to read it again.
+pub fn load_keymap() -> (Keymap, Option<std::time::SystemTime>) {
+    #[derive(Deserialize)]
+    struct Only {
+        #[serde(default)]
+        keymap: Option<Keymap>,
+    }
+    let path = state_file();
+    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let keymap = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Only>(&s).ok())
+        .and_then(|o| o.keymap)
+        .unwrap_or_default();
+    (keymap, modified)
+}
+
+pub fn state_modified() -> Option<std::time::SystemTime> {
+    std::fs::metadata(state_file()).and_then(|m| m.modified()).ok()
+}
+
 pub fn load() -> Saved {
     std::fs::read_to_string(state_file())
         .ok()
@@ -199,6 +243,16 @@ pub fn folder_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keymap_in_state_file() {
+        let saved: Saved = serde_json::from_str(r#"{"tabs":[],"keymap":"vim"}"#).unwrap();
+        assert_eq!(saved.keymap, Some(Keymap::Vim));
+        let old: Saved = serde_json::from_str(r#"{"tabs":[],"intro_seen":true}"#).unwrap();
+        assert_eq!(old.keymap, None);
+        let json = serde_json::to_string(&Saved { keymap: Some(Keymap::Standard), ..Default::default() }).unwrap();
+        assert!(json.contains(r#""keymap":"standard""#), "{json}");
+    }
 
     #[test]
     fn group_root_finds_repo() {
