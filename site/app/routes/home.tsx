@@ -123,7 +123,7 @@ function Hero() {
           className="mb-8 inline-flex items-center gap-2 rounded-full border border-line bg-ink-2 px-3 py-1 text-xs text-mute transition hover:border-lime/40 hover:text-paper"
         >
           <span className="rounded-full bg-lime px-1.5 font-bold text-ink">beta</span>
-          {VERSION} · vim keys in the editor
+          {VERSION} · worktrees in the sidebar
         </a>
         <h1 className="mx-auto max-w-4xl text-5xl leading-[0.95] font-extrabold tracking-tight italic sm:text-7xl">
           Every Claude session,
@@ -394,6 +394,8 @@ function Status() {
 const KEYS: [string[], string][] = [
   [["⌘T"], "New shell in this tab's folder"],
   [["⌘E"], "New Claude session in this tab's folder"],
+  [["⌘⇧E"], "New Claude session in a new git worktree"],
+  [["⌘R"], "Resume a past Claude session here"],
   [["⌘N"], "New shell anywhere: recent folders first"],
   [["⌘D"], "Fork this Claude session into a new tab"],
   [["⌘P"], "Everything you asked this session"],
