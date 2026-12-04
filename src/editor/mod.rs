@@ -12,12 +12,13 @@ mod doc;
 mod files;
 mod highlight;
 mod view;
+pub mod vim;
 
 use std::io::{Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -31,6 +32,9 @@ use ratatui::layout::Rect;
 use buffer::{EditKind, Pos};
 use doc::Doc;
 use files::{Listing, Tree};
+use vim::{Action, Env, Vim};
+
+use crate::state::{self, Keymap};
 
 static HANGUP: AtomicBool = AtomicBool::new(false);
 
@@ -249,10 +253,23 @@ pub struct App {
     last_refresh: Instant,
     title: String,
     quit: bool,
+    /// The keys chosen in Huckit's Preferences, read from its state file.
+    pub keymap: Keymap,
+    /// Vim's modes and commands, while the keymap is Vim.
+    pub vim: Option<Vim>,
+    /// When the state file last changed, to notice a new keymap.
+    state_modified: Option<SystemTime>,
+    /// Where a vim `/` or `?` search started, while its bar is open.
+    search_from: Option<Pos>,
+    /// The direction of the last vim search, for n and N.
+    search_forward: bool,
+    /// The terminal's cursor is a block (vim's Normal mode), not a bar.
+    block_cursor: bool,
 }
 
 impl App {
     fn new(root: PathBuf, open: Option<PathBuf>) -> App {
+        let (keymap, state_modified) = state::load_keymap();
         let mut tree = Tree::new(root.clone());
         tree.rebuild(false);
         let mut app = App {
@@ -279,6 +296,12 @@ impl App {
             last_refresh: Instant::now(),
             title: String::new(),
             quit: false,
+            keymap,
+            vim: (keymap == Keymap::Vim).then(Vim::new),
+            state_modified,
+            search_from: None,
+            search_forward: true,
+            block_cursor: false,
         };
         // A tab closed with unsaved edits left them behind; reopen that file.
         let target = open.or_else(|| Doc::recoveries_under(&app.root).into_iter().next());
@@ -292,6 +315,7 @@ impl App {
         let mut published: Option<(PathBuf, u64)> = None;
         while !self.quit && !hung_up() {
             self.update_title();
+            self.update_cursor_shape();
             term.draw(|f| view::render(self, f))?;
             if event::poll(Duration::from_millis(250))? {
                 self.handle(event::read()?);
@@ -330,9 +354,60 @@ impl App {
         }
     }
 
+    /// A block cursor in vim's Normal and Visual modes, a bar otherwise.
+    fn update_cursor_shape(&mut self) {
+        let block = self.view == View::Editor
+            && self.find.is_none()
+            && self.prompt.is_none()
+            && self.vim.as_ref().is_some_and(Vim::block_cursor);
+        if block != self.block_cursor {
+            let shape = if block { cursor::SetCursorStyle::SteadyBlock } else { cursor::SetCursorStyle::SteadyBar };
+            let _ = execute!(stdout(), shape);
+            self.block_cursor = block;
+        }
+    }
+
+    /// Picks up a keymap changed in Huckit's Preferences.
+    fn check_keymap(&mut self) {
+        let modified = state::state_modified();
+        if modified == self.state_modified {
+            return;
+        }
+        self.state_modified = modified;
+        let (keymap, _) = state::load_keymap();
+        if keymap == self.keymap {
+            return;
+        }
+        if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+            vim.finish(&mut doc.buffer);
+        }
+        self.keymap = keymap;
+        self.vim = (keymap == Keymap::Vim).then(Vim::new);
+        if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+            vim.sync(&mut doc.buffer);
+        }
+        self.say(
+            match keymap {
+                Keymap::Vim => "Vim keys are on. i to type, Esc for Normal mode, :w to save.",
+                Keymap::Standard => "Standard keys are on.",
+            },
+            Tone::Info,
+        );
+    }
+
+    pub fn search_forward(&self) -> bool {
+        self.search_forward
+    }
+
+    /// Picks the wording for the keymap in use.
+    pub fn keys<'a>(&self, standard: &'a str, vim: &'a str) -> &'a str {
+        if self.vim.is_some() { vim } else { standard }
+    }
+
     fn tick(&mut self) {
         if self.last_disk_check.elapsed() >= Duration::from_secs(1) {
             self.last_disk_check = Instant::now();
+            self.check_keymap();
             if let Some(doc) = &mut self.doc {
                 let was = doc.changed_on_disk;
                 if doc.check_disk() {
@@ -374,7 +449,8 @@ impl App {
         match Doc::open(path) {
             Ok(mut doc) => {
                 if doc.take_recovery() {
-                    self.say("Restored unsaved edits from a closed tab. ⌃S keeps them, ⌃R goes back to the file.", Tone::Warn);
+                    let keys = self.keys("⌃S keeps them, ⌃R goes back", ":w keeps them, :e! goes back");
+                    self.say(format!("Restored unsaved edits from a closed tab. {keys} to the file."), Tone::Warn);
                 } else if let Some(why) = &doc.read_only {
                     self.say(why.clone(), Tone::Warn);
                 } else {
@@ -510,13 +586,7 @@ impl App {
     }
 
     fn paste_text(&self) -> String {
-        if cfg!(target_os = "macos")
-            && let Ok(out) = std::process::Command::new("pbpaste").output()
-            && out.status.success()
-        {
-            return String::from_utf8_lossy(&out.stdout).into_owned();
-        }
-        self.clipboard.clone()
+        system_paste(&self.clipboard)
     }
 
     // ---- events ----------------------------------------------------------
@@ -541,6 +611,9 @@ impl App {
             let doc = self.doc.as_mut().unwrap();
             doc.buffer.insert(&text, EditKind::Other);
             self.follow = true;
+            if let Some(vim) = self.vim.as_mut() {
+                vim.sync(&mut doc.buffer);
+            }
         }
     }
 
@@ -577,9 +650,159 @@ impl App {
         }
         match self.view {
             View::Listing => self.listing_key(k),
+            View::Editor if self.find.is_some() && self.vim.is_some() => self.vim_find_key(k),
             View::Editor if self.find.is_some() => self.find_key(k),
+            View::Editor if self.vim.is_some() && self.doc.is_some() => self.vim_key(k),
             View::Editor => self.editor_key(k),
         }
+    }
+
+    // ---- vim -------------------------------------------------------------
+
+    fn vim_key(&mut self, k: KeyEvent) {
+        let page = self.hit.text.height.max(1) as usize;
+        let fallback = self.clipboard.clone();
+        let clipboard = move || system_paste(&fallback);
+        let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) else { return };
+        let env = Env { page, top: doc.scroll_y, read_only: doc.read_only.is_some(), clipboard: &clipboard };
+        let out = vim.key(&mut doc.buffer, k, &env);
+        self.follow = true;
+        if !out.handled {
+            // ⌘ and ⌃ shortcuts vim doesn't use: save, find, the file tree.
+            self.editor_key(k);
+            if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+                vim.sync(&mut doc.buffer);
+            }
+        }
+        for action in out.actions {
+            self.vim_action(action);
+        }
+    }
+
+    fn vim_action(&mut self, action: Action) {
+        let dirty = self.doc.as_ref().is_some_and(|d| d.buffer.dirty());
+        match action {
+            Action::Save => {
+                self.save();
+            }
+            Action::Quit if dirty => self.say("Unsaved changes. :w saves them, :q! quits without saving.", Tone::Warn),
+            Action::Quit | Action::ForceQuit => self.quit = true,
+            Action::SaveQuit { always } => {
+                if (!always && !dirty) || self.save() {
+                    self.quit = true;
+                }
+            }
+            Action::Reload => {
+                let Some(doc) = self.doc.as_mut() else { return };
+                match doc.reload() {
+                    Ok(()) => self.say("Reloaded from disk", Tone::Info),
+                    Err(e) => self.say(e, Tone::Error),
+                }
+                if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+                    vim.sync(&mut doc.buffer);
+                }
+            }
+            Action::Search { forward } => {
+                self.search_forward = forward;
+                self.search_from = self.doc.as_ref().map(|d| d.buffer.cursor);
+                self.find = Some(String::new());
+            }
+            Action::SearchNext { reverse } => {
+                let query = self.last_find.clone();
+                self.vim_search(&query, self.search_forward != reverse);
+            }
+            Action::SearchWord { word, forward } => {
+                self.last_find = word.clone();
+                self.search_forward = forward;
+                self.vim_search(&word, forward);
+            }
+            Action::Copy(text) => self.copy(text),
+            Action::Info(text) => self.say(text, Tone::Info),
+            Action::Warn(text) => self.say(text, Tone::Warn),
+            Action::ReadOnly => {
+                self.editable();
+            }
+        }
+    }
+
+    /// Moves to the next match of `query` after the cursor (or before it).
+    fn vim_search(&mut self, query: &str, forward: bool) {
+        if query.is_empty() {
+            self.say("No previous search", Tone::Warn);
+            return;
+        }
+        let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) else { return };
+        let from = doc.buffer.cursor;
+        match doc.buffer.find_from(query, from, Pos::new(from.line, from.col + 1), forward) {
+            Some((s, _)) => {
+                vim.jump(&mut doc.buffer, s);
+                self.follow = true;
+            }
+            None => self.say(format!("No match for “{query}”"), Tone::Warn),
+        }
+    }
+
+    /// The search bar under vim keys: it searches from where it was opened,
+    /// Enter goes to the match and Esc goes back.
+    fn vim_find_key(&mut self, k: KeyEvent) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        let origin = *self.search_from.get_or_insert(doc.buffer.cursor);
+        let typing = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        let q = self.find.as_mut().unwrap();
+        match k.code {
+            KeyCode::Esc => self.end_vim_search(None, origin),
+            KeyCode::Enter => {
+                let query = std::mem::take(q);
+                self.end_vim_search(Some(query), origin);
+            }
+            KeyCode::Backspace => {
+                if q.pop().is_none() {
+                    self.end_vim_search(None, origin);
+                } else {
+                    self.vim_search_preview(origin);
+                }
+            }
+            KeyCode::Char(c) if typing => {
+                q.push(c);
+                self.vim_search_preview(origin);
+            }
+            _ => {}
+        }
+    }
+
+    /// Selects the match the search would go to, as it's typed.
+    fn vim_search_preview(&mut self, origin: Pos) {
+        let query = self.find.clone().unwrap_or_default();
+        let forward = self.search_forward;
+        let Some(doc) = self.doc.as_mut() else { return };
+        let b = &mut doc.buffer;
+        match b.find_from(&query, origin, Pos::new(origin.line, origin.col + 1), forward) {
+            Some((s, e)) => b.select(s, e),
+            None => b.move_to(origin, false),
+        }
+        self.follow = true;
+    }
+
+    fn end_vim_search(&mut self, query: Option<String>, origin: Pos) {
+        self.find = None;
+        self.search_from = None;
+        let query = query.filter(|q| !q.is_empty());
+        if let Some(q) = &query {
+            self.last_find = q.clone();
+        }
+        let found = query.as_deref().and_then(|q| {
+            let b = &self.doc.as_ref()?.buffer;
+            b.find_from(q, origin, Pos::new(origin.line, origin.col + 1), self.search_forward).map(|(s, _)| s)
+        });
+        if let Some(q) = &query
+            && found.is_none()
+        {
+            self.say(format!("No match for “{q}”"), Tone::Warn);
+        }
+        if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+            vim.jump(&mut doc.buffer, found.unwrap_or(origin));
+        }
+        self.follow = true;
     }
 
     fn listing_key(&mut self, k: KeyEvent) {
@@ -909,6 +1132,24 @@ impl App {
     // ---- mouse -----------------------------------------------------------
 
     fn mouse(&mut self, m: MouseEvent) {
+        // A click ends vim's Visual mode; a finished drag starts it.
+        if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => vim.mouse_down(&mut doc.buffer),
+                MouseEventKind::Up(_) => {
+                    self.mouse_events(m);
+                    if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+                        vim.sync(&mut doc.buffer);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.mouse_events(m);
+    }
+
+    fn mouse_events(&mut self, m: MouseEvent) {
         let (x, y) = (m.column, m.row);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1045,6 +1286,17 @@ impl App {
             self.follow = false;
         }
     }
+}
+
+/// The system clipboard, or `fallback` (our own last copy) where there's none.
+fn system_paste(fallback: &str) -> String {
+    if cfg!(target_os = "macos")
+        && let Ok(out) = std::process::Command::new("pbpaste").output()
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout).into_owned();
+    }
+    fallback.to_string()
 }
 
 fn base64(bytes: &[u8]) -> String {

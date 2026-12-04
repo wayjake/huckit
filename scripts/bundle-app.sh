@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 BUNDLE="${1:-target/Huckit.app}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 # macOS wants the bundle's short version to be numbers only; the full
-# string (with any -alpha.N) goes in CFBundleVersion.
+# string (with any -beta.N) goes in CFBundleVersion.
 SHORT="${VERSION%%-*}"
 
 rm -rf "$BUNDLE"

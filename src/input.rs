@@ -146,6 +146,10 @@ pub fn encode_super(key: Key, m: Modifiers) -> Option<Vec<u8>> {
     })
 }
 
+/// Esc for Huckit's editor, as a CSI-u key. A bare ESC byte followed
+/// quickly by another key reads as ⌥ and that key (vim's `Esc :w`).
+pub const EDITOR_ESCAPE: &[u8] = b"\x1b[27u";
+
 pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         // Strip anything that would end the paste early.

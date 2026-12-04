@@ -95,6 +95,8 @@ struct Edit {
     cursor_after: Pos,
     kind: EditKind,
     at: Instant,
+    /// Edits made between `begin_group` and `end_group` undo as one.
+    group: Option<u64>,
 }
 
 /// Typing pauses longer than this start a new undo step.
@@ -106,7 +108,7 @@ pub struct Buffer {
     /// The other end of the selection, when there is one.
     pub anchor: Option<Pos>,
     /// The display column up/down moves try to keep.
-    want_col: Option<usize>,
+    pub want_col: Option<usize>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     next_id: u64,
@@ -115,6 +117,8 @@ pub struct Buffer {
     pub changed_from: usize,
     /// Indent with a tab character rather than spaces.
     pub tabs: bool,
+    /// The undo group new edits join, if one is open.
+    group: Option<u64>,
 }
 
 impl Buffer {
@@ -133,6 +137,7 @@ impl Buffer {
             saved_id: 0,
             changed_from: 0,
             tabs,
+            group: None,
         }
     }
 
@@ -250,6 +255,7 @@ impl Buffer {
         if let Some(prev) = self.undo.last_mut()
             && kind != EditKind::Other
             && prev.kind == kind
+            && prev.group == self.group
             && now.duration_since(prev.at) < MERGE_WITHIN
             && !text.contains('\n')
         {
@@ -291,8 +297,20 @@ impl Buffer {
             cursor_after: after,
             kind,
             at: now,
+            group: self.group,
         });
         self.next_id += 1;
+    }
+
+    /// Edits from now until `end_group` undo and redo as one step: a vim
+    /// change such as `cw` followed by what was typed.
+    pub fn begin_group(&mut self) {
+        self.group = Some(self.next_id);
+        self.next_id += 1;
+    }
+
+    pub fn end_group(&mut self) {
+        self.group = None;
     }
 
     fn end_of(start: Pos, text: &str) -> Pos {
@@ -306,24 +324,42 @@ impl Buffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(edit) = self.undo.pop() else { return false };
-        let end = Self::end_of(edit.start, &edit.inserted);
-        self.splice(edit.start, end, &edit.removed);
-        self.cursor = edit.cursor_before;
-        self.anchor = edit.anchor_before;
+        self.group = None;
+        let Some(first) = self.undo.pop() else { return false };
+        let group = first.group;
+        let mut edit = first;
+        loop {
+            let end = Self::end_of(edit.start, &edit.inserted);
+            self.splice(edit.start, end, &edit.removed);
+            self.cursor = edit.cursor_before;
+            self.anchor = edit.anchor_before;
+            self.redo.push(edit);
+            match self.undo.last() {
+                Some(next) if group.is_some() && next.group == group => edit = self.undo.pop().unwrap(),
+                _ => break,
+            }
+        }
         self.want_col = None;
-        self.redo.push(edit);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(edit) = self.redo.pop() else { return false };
-        let end = Self::end_of(edit.start, &edit.removed);
-        self.splice(edit.start, end, &edit.inserted);
-        self.cursor = edit.cursor_after;
+        self.group = None;
+        let Some(first) = self.redo.pop() else { return false };
+        let group = first.group;
+        let mut edit = first;
+        loop {
+            let end = Self::end_of(edit.start, &edit.removed);
+            self.splice(edit.start, end, &edit.inserted);
+            self.cursor = edit.cursor_after;
+            self.undo.push(edit);
+            match self.redo.last() {
+                Some(next) if group.is_some() && next.group == group => edit = self.redo.pop().unwrap(),
+                _ => break,
+            }
+        }
         self.anchor = None;
         self.want_col = None;
-        self.undo.push(edit);
         true
     }
 
@@ -591,6 +627,13 @@ impl Buffer {
     /// Find `query` after (or before) the cursor, wrapping around. Lowercase
     /// queries match either case.
     pub fn find(&self, query: &str, forward: bool) -> Option<(Pos, Pos)> {
+        let (from, to) = self.selection().unwrap_or((self.cursor, self.cursor));
+        self.find_from(query, from, to, forward)
+    }
+
+    /// Find `query` after `from` (or at it, when `from == to`), or before
+    /// `from` going backward, wrapping around.
+    pub fn find_from(&self, query: &str, from: Pos, to: Pos, forward: bool) -> Option<(Pos, Pos)> {
         if query.is_empty() {
             return None;
         }
@@ -605,7 +648,6 @@ impl Buffer {
             (0..chars.len().saturating_sub(q.len() - 1)).filter(|&i| chars[i..].starts_with(&q)).collect()
         };
         let n = self.lines.len();
-        let (from, to) = self.selection().unwrap_or((self.cursor, self.cursor));
         for step in 0..=n {
             let line = if forward { (from.line + step) % n } else { (from.line + n - step % n) % n };
             let hits = matches_in(&self.lines[line]);
@@ -708,6 +750,29 @@ mod tests {
         assert_eq!(b.word_right_of(Pos::new(0, 7)), Pos::new(0, 12));
         assert_eq!(b.word_left_of(Pos::new(0, 9)), Pos::new(0, 4));
         assert_eq!(b.word_at(Pos::new(0, 5)), (Pos::new(0, 4), Pos::new(0, 7)));
+    }
+
+    #[test]
+    fn grouped_edits_undo_together() {
+        let mut b = buf("one two");
+        b.begin_group();
+        b.replace(Pos::new(0, 4), Pos::new(0, 7), "", EditKind::Other);
+        for c in ["t", "e", "n"] {
+            b.insert(c, EditKind::Typing);
+        }
+        b.end_group();
+        b.insert("!", EditKind::Typing);
+        assert_eq!(b.text(), "one ten!");
+        b.undo();
+        assert_eq!(b.text(), "one ten");
+        b.undo();
+        assert_eq!(b.text(), "one two");
+        assert!(!b.dirty());
+        b.redo();
+        assert_eq!(b.text(), "one ten");
+        assert_eq!(b.cursor, Pos::new(0, 7));
+        b.redo();
+        assert_eq!(b.text(), "one ten!");
     }
 
     #[test]

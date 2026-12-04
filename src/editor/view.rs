@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use super::buffer::{Pos, char_width, display_col};
 use super::files::{age, human_size};
 use super::highlight::{self, Kind};
+use super::vim::Mode;
 use super::{App, Button, Tone, View};
 
 const BAR: Color = Color::Rgb(0x1a, 0x1d, 0x23);
@@ -294,7 +295,7 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     app.hit.toggle = Rect::new(tx, header.y, tw, 1);
 
     // Text.
-    let sel = doc.buffer.selection();
+    let sel = app.vim.as_ref().and_then(|v| v.selection(&doc.buffer)).or(doc.buffer.selection());
     let query = app.find.clone().filter(|q| !q.is_empty());
     let read_only_empty = doc.read_only.is_some() && doc.buffer.lines.len() == 1 && doc.buffer.lines[0].is_empty();
     for row in 0..text_h {
@@ -366,26 +367,55 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
         doc.lang.name,
         if doc.eol == "\r\n" { "  CRLF" } else { "" }
     );
-    let hints = " ⌃S save  ⌃F find  ⌃Z undo  ⌃B files  ⌃W close  ⌃Q quit".to_string();
+    let pending = app.vim.as_ref().map(|v| v.pending()).filter(|p| !p.is_empty());
+    let pos = match pending {
+        Some(p) => format!("{p}   {pos}"),
+        None => pos,
+    };
+    let hints = match app.vim.as_ref() {
+        None => " ⌃S save  ⌃F find  ⌃Z undo  ⌃B files  ⌃W close  ⌃Q quit".to_string(),
+        Some(v) => match v.mode {
+            Mode::Normal => format!(" {}   i insert  v select  :w save  :q quit  / find  u undo  ⌘B files", v.mode_label()),
+            Mode::Insert => format!(" {}   esc Normal mode  ⌘S save", v.mode_label()),
+            _ => format!(" {}   d delete  y copy  c change  > indent  esc cancel", v.mode_label()),
+        },
+    };
     let changed = doc.changed_on_disk;
     let cursor_screen = (cursor.line >= doc.scroll_y && cursor.line < doc.scroll_y + text_h && cursor_x >= doc.scroll_x && cursor_x - doc.scroll_x < text_w)
         .then(|| Position::new(text.x + gutter + (cursor_x - doc.scroll_x) as u16, text.y + (cursor.line - doc.scroll_y) as u16));
 
     let buf = f.buffer_mut();
+    // Vim's : line.
+    if let Some(line) = app.vim.as_ref().and_then(|v| v.cmdline.clone()).filter(|_| app.prompt.is_none()) {
+        let x = status.x + put(buf, status.x, status.y, ":", status.width, Style::new().fg(TEXT).bg(BAR));
+        let w = put(buf, x, status.y, &line, status.width.saturating_sub(x - status.x), Style::new().fg(TEXT).bg(BAR));
+        right_text(buf, status, &pos);
+        f.set_cursor_position(Position::new(x + w, status.y));
+        return;
+    }
     if let Some(q) = app.find.clone().filter(|_| app.prompt.is_none()) {
-        let label = " Find: ";
+        let vim = app.vim.is_some();
+        let label = match (vim, app.search_forward()) {
+            (false, _) => " Find: ",
+            (true, true) => " /",
+            (true, false) => " ?",
+        };
         let mut x = status.x;
         x += put(buf, x, status.y, label, status.width, Style::new().fg(MUTED).bg(BAR));
         let qw = put(buf, x, status.y, &q, status.width.saturating_sub(x), Style::new().fg(TEXT).bg(BAR));
         let cursor_at = Position::new(x + qw, status.y);
         x += qw + 3;
-        put(buf, x, status.y, "↵ next  ⇧↵ previous  esc done", status.width.saturating_sub(x), Style::new().fg(FAINT).bg(BAR));
+        let keys = if vim { "↵ go  esc cancel" } else { "↵ next  ⇧↵ previous  esc done" };
+        put(buf, x, status.y, keys, status.width.saturating_sub(x), Style::new().fg(FAINT).bg(BAR));
         right_text(buf, status, &pos);
         f.set_cursor_position(cursor_at);
         return;
     }
     if changed && app.prompt.is_none() && !fresh_message(app) {
-        let warn = " Changed on disk. ⌃R reloads it and drops your edits; ⌃S overwrites it.";
+        let warn = app.keys(
+            " Changed on disk. ⌃R reloads it and drops your edits; ⌃S overwrites it.",
+            " Changed on disk. :e! reloads it and drops your edits; :w overwrites it.",
+        );
         put(buf, status.x, status.y, warn, status.width, Style::new().fg(WARN).bg(BAR));
         right_text(buf, status, &pos);
     } else {

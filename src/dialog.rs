@@ -45,8 +45,9 @@ fn take_keys(ctx: &egui::Context) -> Keys {
     })
 }
 
-/// A card over a dimmed window. Clicking the dimmed part cancels.
-fn modal<R>(ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, bool) {
+/// A card `width` wide over a dimmed window, and whether the dimmed part was
+/// clicked (which cancels). Also used by Help and Preferences.
+pub fn modal<R>(ctx: &egui::Context, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, bool) {
     let screen = ctx.content_rect();
     let outside = egui::Area::new(egui::Id::unique("dialog-backdrop"))
         .order(Order::Foreground)
@@ -61,7 +62,7 @@ fn modal<R>(ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, bo
         .order(Order::Tooltip)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, (screen.height() * 0.14).max(40.0)))
         .show(ctx, |ui| {
-            ui.set_width(WIDTH.min(screen.width() - 40.0));
+            ui.set_width(width.min(screen.width() - 40.0));
             egui::Frame::new()
                 .fill(theme::SIDEBAR_BG)
                 .stroke(Stroke::new(1.0, theme::SIDEBAR_ACTIVE))
@@ -132,7 +133,7 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
     }
     let moved = keys.up || keys.down;
 
-    let (clicked, outside) = modal(ctx, |ui| {
+    let (clicked, outside) = modal(ctx, WIDTH, |ui| {
         heading(ui, "New tab in…");
         field(ui, &mut picker.query, "Search folders, or type a path like ~/Work/", completed);
         picker.refresh();
@@ -219,7 +220,7 @@ pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, act
     if keys.enter || keys.cmd_enter {
         return Outcome::Done(());
     }
-    let ((ok, cancel), outside) = modal(ctx, |ui| {
+    let ((ok, cancel), outside) = modal(ctx, WIDTH, |ui| {
         heading(ui, title);
         field(ui, text, placeholder, false);
         ui.add_space(6.0);

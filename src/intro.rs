@@ -1,12 +1,28 @@
-//! The first-run intro: three short cards with the basics, and a note that
-//! this is an alpha. It opens on first launch, and again from the footer.
+//! The first-run intro: three short cards with the basics and a note that
+//! this is a beta, then a choice of keys for the editor. It opens on first
+//! launch, and again from the footer and from Help. Someone who saw the intro
+//! before the keymap choice existed gets just that card, once.
 
 use eframe::egui::{self, Align2, Color32, FontId, Key, Margin, Order, RichText, Sense, Stroke, Vec2};
 
+use crate::state::Keymap;
 use crate::theme;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const STEPS: usize = 3;
+
+/// "alpha" or "beta", from the version's pre-release part; empty for a release.
+pub fn stage() -> &'static str {
+    let pre = VERSION.split_once('-').map_or("", |(_, pre)| pre);
+    ["alpha", "beta"].into_iter().find(|s| pre.starts_with(s)).unwrap_or("")
+}
+
+/// The version as the footers show it: "beta 0.1.0-beta.1".
+pub fn version_label() -> String {
+    format!("{} {VERSION}", stage()).trim_start().to_string()
+}
+pub const STEPS: usize = 4;
+/// The card that asks which keys the editor should use.
+pub const KEYMAP_STEP: usize = 3;
 const FEEDBACK: &str = "github.com/wayjake/huckit/issues";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14,15 +30,19 @@ pub enum Choice {
     Next,
     Back,
     Close,
+    Pick(Keymap),
 }
 
 /// The keys that move through the intro. While it is open, every other key
-/// belongs to it, so none of them reach the shell.
-pub fn key_choice(key: Key) -> Option<Choice> {
+/// belongs to it, so none of them reach the shell. On the keymap card, ↑ and
+/// ↓ (or 1 and 2) pick, since ← and → move between cards.
+pub fn key_choice(key: Key, step: usize) -> Option<Choice> {
     match key {
         Key::ArrowRight | Key::Enter => Some(Choice::Next),
         Key::ArrowLeft => Some(Choice::Back),
         Key::Escape => Some(Choice::Close),
+        Key::ArrowUp | Key::Num1 if step == KEYMAP_STEP => Some(Choice::Pick(Keymap::Standard)),
+        Key::ArrowDown | Key::Num2 if step == KEYMAP_STEP => Some(Choice::Pick(Keymap::Vim)),
         _ => None,
     }
 }
@@ -44,12 +64,12 @@ const fn plain(text: &'static str) -> Line {
 
 struct Card {
     title: &'static str,
-    /// The alpha notice, shown above the lines on the first card.
+    /// The beta notice, shown above the lines on the first card.
     notice: bool,
     lines: &'static [Line],
 }
 
-const CARDS: [Card; STEPS] = [
+const CARDS: [Card; STEPS - 1] = [
     Card {
         title: "Welcome to Huckit",
         notice: true,
@@ -80,8 +100,9 @@ const CARDS: [Card; STEPS] = [
     },
 ];
 
-/// Draws the intro for `step`, and reports a click on one of its buttons.
-pub fn show(ctx: &egui::Context, step: usize) -> Option<Choice> {
+/// Draws the intro for `step`, with `keymap` picked on the keymap card, and
+/// reports a click on one of its buttons.
+pub fn show(ctx: &egui::Context, step: usize, keymap: Keymap) -> Option<Choice> {
     let screen = ctx.content_rect();
     let mut choice = None;
 
@@ -106,7 +127,7 @@ pub fn show(ctx: &egui::Context, step: usize) -> Option<Choice> {
                 .corner_radius(12)
                 .inner_margin(Margin::same(24))
                 .show(ui, |ui| {
-                    choice = card(ui, step);
+                    choice = if step == KEYMAP_STEP { keymap_card(ui, keymap) } else { card(ui, step) };
                 });
         });
 
@@ -115,18 +136,17 @@ pub fn show(ctx: &egui::Context, step: usize) -> Option<Choice> {
 
 fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
     let mut choice = None;
-    let card = &CARDS[step.min(STEPS - 1)];
-    let last = step + 1 == STEPS;
+    let card = &CARDS[step.min(CARDS.len() - 1)];
 
     ui.horizontal(|ui| {
         ui.label(RichText::new(card.title).font(FontId::proportional(20.0)).strong().color(theme::TEXT));
-        if step == 0 {
+        if step == 0 && !stage().is_empty() {
             egui::Frame::new()
                 .fill(theme::CLAUDE)
                 .corner_radius(4)
                 .inner_margin(Margin::symmetric(6, 1))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("ALPHA").small().strong().color(theme::SIDEBAR_BG));
+                    ui.label(RichText::new(stage().to_uppercase()).small().strong().color(theme::SIDEBAR_BG));
                 });
         }
     });
@@ -153,14 +173,24 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
     }
 
     if card.notice {
-        alpha_notice(ui);
+        stage_notice(ui);
         ui.add_space(4.0);
         ui.label(RichText::new(format!("Version {VERSION}. Bug reports and ideas: {FEEDBACK}")).small().color(theme::MUTED));
     }
 
     ui.add_space(18.0);
+    if let Some(c) = buttons(ui, step, "← → to move · Esc to skip") {
+        choice = Some(c);
+    }
+    choice
+}
+
+/// Skip, Back and Next (Start on the last card), and the step dots.
+fn buttons(ui: &mut egui::Ui, step: usize, hint: &str) -> Option<Choice> {
+    let mut choice = None;
+    let last = step + 1 == STEPS;
     ui.horizontal(|ui| {
-        if ui.add(egui::Button::new(RichText::new("Skip").color(theme::MUTED)).frame(false)).clicked() {
+        if !last && ui.add(egui::Button::new(RichText::new("Skip").color(theme::MUTED)).frame(false)).clicked() {
             choice = Some(Choice::Close);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -177,15 +207,110 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
     ui.horizontal(|ui| {
         dots(ui, step);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new("← → to move · Esc to skip").small().color(theme::MUTED));
+            ui.label(RichText::new(hint).small().color(theme::MUTED));
         });
     });
-
     choice
 }
 
-/// A notice that this is an alpha: what to expect, and where to report it.
-fn alpha_notice(ui: &mut egui::Ui) {
+/// The last card: which keys the editor uses.
+fn keymap_card(ui: &mut egui::Ui, keymap: Keymap) -> Option<Choice> {
+    let mut choice = None;
+    ui.label(RichText::new("Pick your editor keys").font(FontId::proportional(20.0)).strong().color(theme::TEXT));
+    ui.add_space(8.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("⌘O opens a text editor in a new tab, for checking Claude's work. Which keys should it use?")
+                .size(14.0)
+                .color(theme::TEXT),
+        )
+        .wrap(),
+    );
+    ui.add_space(12.0);
+    for option in [Keymap::Standard, Keymap::Vim] {
+        if keymap_option(ui, option, keymap == option).clicked() {
+            choice = Some(Choice::Pick(option));
+        }
+        ui.add_space(8.0);
+    }
+    ui.label(RichText::new("You can change this any time in Preferences (⌘,).").small().color(theme::MUTED));
+    ui.add_space(18.0);
+    if let Some(c) = buttons(ui, KEYMAP_STEP, "↑ ↓ to pick · Enter to start") {
+        choice = Some(c);
+    }
+    choice
+}
+
+/// What each keymap is, in a line, and a few of its keys.
+pub fn keymap_blurb(keymap: Keymap) -> (&'static str, &'static [(&'static str, &'static str)]) {
+    match keymap {
+        Keymap::Standard => (
+            "Like most Mac editors. Type anywhere, and use the shortcuts you know.",
+            &[("⌘S", "save"), ("⌘F", "find"), ("⌘Z", "undo"), ("⇧ arrows", "select")],
+        ),
+        Keymap::Vim => (
+            "Modal editing. Normal mode moves and edits; i switches to typing.",
+            &[("hjkl", "move"), ("ciw", "change word"), (":w", "save"), (":q", "quit")],
+        ),
+    }
+}
+
+/// One keymap as a card to click. Shared with Preferences.
+pub fn keymap_option(ui: &mut egui::Ui, keymap: Keymap, selected: bool) -> egui::Response {
+    let (blurb, keys) = keymap_blurb(keymap);
+    let stroke = if selected { Stroke::new(1.5, theme::CLAUDE) } else { Stroke::new(1.0, theme::SIDEBAR_ACTIVE) };
+    let inner = egui::Frame::new()
+        .stroke(stroke)
+        .fill(if selected { theme::SIDEBAR_HOVER } else { Color32::TRANSPARENT })
+        .corner_radius(8)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                radio(ui, selected);
+                ui.label(RichText::new(keymap.label()).size(15.0).strong().color(theme::TEXT));
+            });
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(blurb).size(13.0).color(theme::MUTED)).wrap());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (key, what) in keys {
+                    keycap(ui, key);
+                    ui.label(RichText::new(*what).size(12.5).color(theme::MUTED));
+                    ui.add_space(6.0);
+                }
+            });
+        });
+    ui.interact(inner.response.rect, ui.scope_id().with(("keymap", keymap.label())), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn radio(ui: &mut egui::Ui, on: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    let c = rect.center();
+    ui.painter().circle_stroke(c, 6.0, Stroke::new(1.5, if on { theme::CLAUDE } else { theme::MUTED }));
+    if on {
+        ui.painter().circle_filled(c, 3.0, theme::CLAUDE);
+    }
+}
+
+/// A key drawn as a keycap.
+pub fn keycap(ui: &mut egui::Ui, key: &str) {
+    egui::Frame::new()
+        .fill(theme::SIDEBAR_ACTIVE)
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            // Monospace keeps letters like `f t F T` apart; Menlo draws ⌘ and
+            // ⇧ too small, so keys with those use the proportional font.
+            let text = RichText::new(key).size(12.5).color(theme::TEXT);
+            ui.label(if key.is_ascii() { text.monospace() } else { text });
+        });
+}
+
+/// A notice that this is a beta: what to expect, and where to report it.
+fn stage_notice(ui: &mut egui::Ui) {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, theme::CLAUDE))
         .corner_radius(8)
@@ -193,7 +318,7 @@ fn alpha_notice(ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "This is an alpha. Expect rough edges, things that break, and settings that change between builds. \
+                    "This is a beta. Expect some rough edges, and settings that may change between builds. \
                      Use it, and tell us what goes wrong.",
                 )
                 .size(13.5)

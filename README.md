@@ -41,8 +41,8 @@ without losing the thread.
 - It stays light. It's native Rust on Metal: about 75 MB for the app, against
   about 200 MB for each `claude` it runs.
 
-> Huckit is alpha software. Expect rough edges, and settings may change between
-> builds. Bug reports and ideas are welcome in
+> Huckit is beta software. Expect some rough edges, and settings may change
+> between builds. Bug reports and ideas are welcome in
 > [Issues](https://github.com/wayjake/huckit/issues).
 
 ## Install
@@ -95,6 +95,8 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘K | Clear scrollback |
 | ⌘-click | Open the link under the pointer (hold ⌘ to see it underlined) |
 | ⌘= / ⌘- / ⌘0 | Font size |
+| ⌘, | Preferences: the editor's keys, and update checks |
+| ⌘/ | Help: how Huckit works, and every key. The **?** at the top right opens it too |
 
 Links are found two ways: links a program marks up (OSC 8, which Claude Code
 uses), and plain `http://`, `https://` and `file://` URLs in the text, including
@@ -127,6 +129,10 @@ for the common languages (Rust, TypeScript and JavaScript, Python, Go, C,
 shell, TOML, YAML, JSON, HTML, CSS, Markdown and a few more). There's nothing
 beyond that: no completion and no language server.
 
+The first launch asks which keys the editor should use: **Standard** (below,
+like most Mac editors) or **Vim**. Change it any time in Preferences (⌘,);
+editor tabs that are already open switch within a second.
+
 | Key | Does |
 |---|---|
 | ⌘S / ⌃S | Save |
@@ -143,10 +149,30 @@ beyond that: no completion and no language server.
 | ⌥⌫, ⌘⌫ | Delete a word, delete to the start of the line |
 | Tab / ⇧Tab | Indent, or indent and outdent the selected lines |
 
+### Vim keys
+
+With Vim keys the editor starts in Normal mode, and the status line shows the
+mode. It covers what most edits need:
+
+- Normal, Insert, Visual (`v`) and Visual Line (`V`) modes, with counts.
+- Motions: `h j k l`, `w b e W B E`, `0 ^ $`, `gg G`, `f F t T ; ,`, `%`,
+  `{ }`, `H M L`, `+ -`, and ⌃D ⌃U ⌃F ⌃B.
+- `d c y > <` with a motion, a text object (`iw aw iW aW`, quotes, and
+  `( ) { } [ ] < >`) or doubled (`dd cc yy >> <<`).
+- `x X s S D C Y r J ~ p P u ⌃R .`, and `i a I A o O` to type.
+- `/ ? n N * #` to search, and `:w :q :q! :wq :x :e! :<line>`.
+
+⌘ shortcuts still work in every mode (⌘S, ⌘Z, ⌘F, ⌘B, ⌘C, ⌘V). Yanks and
+deletes also go to the system clipboard, and `p` pastes from it when something
+newer was copied elsewhere. Not covered: named registers, marks, macros,
+visual block mode, `:s` and other ex commands, and counts on inserts. The
+folder listing works the same with either keymap.
+
 Terminals don't pass ⌘ keys to the programs in them, so Huckit sends ⌘ keys
 it doesn't use itself to the editor as CSI-u keys with the Super modifier
 (the kitty keyboard protocol's encoding), but only while the editor is in the
-foreground. In other terminals, use the ⌃ keys.
+foreground. In other terminals, use the ⌃ keys. Esc goes to the editor as a
+CSI-u key too, so `Esc` followed quickly by `:w` can't read as ⌥:.
 
 When the open file changes on disk (Claude edited it, say) and you have no
 unsaved edits, it reloads. If you do, the status line says so: ⌃R takes the
@@ -249,12 +275,15 @@ about 200 MB for each `claude` process it runs.
 | `src/prompts.rs` | Reads your prompts from a session transcript |
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
-| `src/state.rs` | Saved tabs and folder grouping |
+| `src/state.rs` | Saved tabs, the editor keymap, and folder grouping |
 | `src/picker.rs` | The ⌘N folder list: recent folders, `~`, search and paths |
 | `src/dialog.rs` | The ⌘N folder picker and the fork/rename name dialog |
+| `src/intro.rs` | The first-run intro, ending with the choice of editor keys |
+| `src/help.rs` | Help (⌘/ or the **?** at the top right) |
+| `src/prefs.rs` | Preferences (⌘,) |
 | `src/app.rs` | Sidebar, shortcuts, the terminal widget |
 | `src/snapshot.rs` | Debug screenshots (see CLAUDE.md) |
-| `src/editor/` | `huckit edit`: the text editor (ratatui). `buffer.rs` (text, cursor, undo) and `highlight.rs` have no UI and are unit-tested |
+| `src/editor/` | `huckit edit`: the text editor (ratatui). `buffer.rs` (text, cursor, undo), `vim.rs` (vim keys) and `highlight.rs` have no UI and are unit-tested |
 
 `cargo test` runs the unit tests and headless PTY tests.
 

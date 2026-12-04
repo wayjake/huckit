@@ -17,17 +17,19 @@ use eframe::egui::{
 
 use crate::claude::{self, AgentStatus, ClaudeLaunch};
 use crate::dialog::{self, Outcome};
+use crate::help::{self, Help};
 use crate::input::{self, MouseButton};
 use crate::intro::{self, Choice};
 use crate::links;
 use crate::picker::{self, Picker};
+use crate::prefs;
 use crate::procinfo;
 use crate::prompts::{self, PromptLog};
 use crate::render::{self, Metrics};
 use crate::seek;
 use crate::session::{self, Session, SpawnOptions, Waker};
 use crate::snapshot;
-use crate::state::{self, Saved, SavedTab};
+use crate::state::{self, Keymap, Saved, SavedTab};
 use crate::theme;
 use crate::update::{self, Phase, Updater};
 
@@ -142,6 +144,10 @@ enum Dialog {
     /// What to call a fork of `tab` before it starts (⌘D), or a new name for
     /// `tab` itself.
     Name { tab: u64, text: String, fork: bool },
+    /// How Huckit works, and every key (⌘/, or the ? at the top right).
+    Help(Help),
+    /// The editor's keys and update checks (⌘,).
+    Prefs,
 }
 
 pub struct App {
@@ -191,6 +197,10 @@ pub struct App {
     dialog: Option<Dialog>,
     /// Folders tabs were opened in or moved to, most recent first.
     recent_folders: Vec<PathBuf>,
+    /// The editor's keys. None until chosen in the intro.
+    keymap: Option<Keymap>,
+    /// The keymap picked on the intro's keymap card, saved when it closes.
+    intro_pick: Keymap,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -279,6 +289,8 @@ impl App {
             restarting: false,
             dialog: None,
             recent_folders: Vec::new(),
+            keymap: None,
+            intro_pick: Keymap::Standard,
         };
 
         app.restore(state::load());
@@ -299,7 +311,17 @@ impl App {
         self.show_prompts = saved.show_prompts;
         self.intro_seen = saved.intro_seen;
         self.check_updates = saved.check_updates.unwrap_or(true);
-        self.intro = (!saved.intro_seen).then_some(0);
+        self.keymap = saved.keymap;
+        self.intro_pick = saved.keymap.unwrap_or_default();
+        // Someone who saw the intro before it asked about editor keys gets
+        // just that card.
+        self.intro = if !saved.intro_seen {
+            Some(0)
+        } else if saved.keymap.is_none() {
+            Some(intro::KEYMAP_STEP)
+        } else {
+            None
+        };
         self.sidebar_width = saved.sidebar_width.unwrap_or(SIDEBAR_WIDTH).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         let mut ids = Vec::new();
         for tab in saved.tabs {
@@ -581,6 +603,40 @@ impl App {
         self.dialog = Some(dialog);
     }
 
+    /// Opens Help, or closes it when it's already open (⌘/).
+    fn toggle_help(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Help(_))) {
+            self.dialog = None;
+        } else if self.dialog.is_none() || matches!(self.dialog, Some(Dialog::Prefs)) {
+            self.dialog = None;
+            self.open_dialog(Dialog::Help(Help::new(self.keymap.unwrap_or_default())));
+        }
+    }
+
+    /// Opens Preferences, or closes it when it's already open (⌘,).
+    fn toggle_prefs(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Prefs)) {
+            self.dialog = None;
+        } else if self.dialog.is_none() || matches!(self.dialog, Some(Dialog::Help(_))) {
+            self.dialog = None;
+            self.open_dialog(Dialog::Prefs);
+        }
+    }
+
+    /// The editor's keys changed. It's saved straight away, since editor
+    /// tabs read it from the state file.
+    fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = Some(keymap);
+        self.intro_pick = keymap;
+        self.save();
+    }
+
+    fn show_intro(&mut self) {
+        self.dialog = None;
+        self.intro_pick = self.keymap.unwrap_or_default();
+        self.intro = Some(0);
+    }
+
     /// Draws the open dialog and acts on its answer.
     fn show_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut open) = self.dialog.take() else { return };
@@ -591,6 +647,33 @@ impl App {
                 Outcome::Done((dir, claude)) => {
                     let launch = if claude { Launch::Claude(ClaudeLaunch::New) } else { Launch::Shell };
                     self.spawn(dir, launch);
+                    return;
+                }
+            },
+            Dialog::Help(help) => match help::show(ctx, help, self.keymap.unwrap_or_default()) {
+                help::Outcome::Open => {}
+                help::Outcome::Close => return,
+                help::Outcome::Intro => {
+                    self.show_intro();
+                    return;
+                }
+                help::Outcome::Prefs => open = Dialog::Prefs,
+            },
+            Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates) {
+                prefs::Outcome::Open => {}
+                prefs::Outcome::Close => return,
+                prefs::Outcome::Keymap(k) => self.set_keymap(k),
+                prefs::Outcome::CheckUpdates(on) => {
+                    self.check_updates = on;
+                    self.mark_dirty();
+                }
+                prefs::Outcome::CheckNow => {
+                    self.updater.dismissed = None;
+                    self.updater.check_now();
+                    self.toast("Checking for updates…".into());
+                }
+                prefs::Outcome::Intro => {
+                    self.show_intro();
                     return;
                 }
             },
@@ -820,8 +903,11 @@ impl App {
                 format!("folder query={:?} selected={} entries={shown:?}", p.query, p.selected)
             }
             Some(Dialog::Name { tab, text, fork }) => format!("name tab={tab} fork={fork} text={text:?}"),
+            Some(Dialog::Help(h)) => format!("help page={:?} keys={:?}", h.page, h.keys),
+            Some(Dialog::Prefs) => "prefs".to_string(),
         };
         out.push_str(&format!("=== dialog {dialog}\n"));
+        out.push_str(&format!("=== intro {:?} pick={:?} keymap={:?}\n", self.intro, self.intro_pick, self.keymap));
         let recent: Vec<String> = self.recent_folders.iter().map(|p| state::tildify(p)).collect();
         out.push_str(&format!("=== recent {recent:?}\n"));
         snapshot::write_text(&out);
@@ -860,6 +946,7 @@ impl App {
             intro_seen: self.intro_seen,
             check_updates: Some(self.check_updates),
             recent_folders: self.recent_folders.clone(),
+            keymap: self.keymap,
         });
         self.dirty_since = None;
     }
@@ -887,6 +974,8 @@ impl App {
             Key::D => self.ask_fork(),
             Key::N => self.ask_folder(),
             Key::P => self.toggle_prompts(),
+            Key::Comma => self.toggle_prefs(),
+            Key::Slash | Key::Questionmark => self.toggle_help(),
             // The editor asks about unsaved changes, then quits, which
             // closes the tab.
             Key::W if self.active_tab().is_some_and(|t| t.editor_running) => {
@@ -980,6 +1069,12 @@ impl App {
                         skip_text = true;
                         continue;
                     }
+                    // A bare Esc followed quickly by another key reads as
+                    // ⌥+key to the editor. Sent as a CSI-u key it can't be.
+                    if *key == Key::Escape && modifiers.is_none() && self.active_tab().is_some_and(|t| t.editor_running) {
+                        self.write_to_active(input::EDITOR_ESCAPE.to_vec());
+                        continue;
+                    }
                     if let Some(bytes) = input::encode_key(*key, *modifiers, mode) {
                         self.write_to_active(bytes);
                         if modifiers.alt || modifiers.ctrl {
@@ -1021,6 +1116,12 @@ impl App {
                 Event::Key { key: Key::Q, pressed: true, modifiers, .. } if modifiers.mac_cmd => {
                     self.shortcut(ctx, Key::Q, *modifiers);
                 }
+                // ⌘/ and ⌘, close Help and Preferences, or swap one for the other.
+                Event::Key { key: key @ (Key::Slash | Key::Questionmark | Key::Comma), pressed: true, modifiers, .. }
+                    if modifiers.mac_cmd && matches!(self.dialog, Some(Dialog::Help(_) | Dialog::Prefs)) =>
+                {
+                    self.shortcut(ctx, *key, *modifiers);
+                }
                 Event::WindowFocused(focused) => self.window_focus(*focused),
                 _ => {}
             }
@@ -1036,7 +1137,9 @@ impl App {
             let Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
             if modifiers.mac_cmd {
                 self.shortcut(ctx, *key, *modifiers);
-            } else if let Some(choice) = intro::key_choice(*key) {
+            } else if let Some(step) = self.intro
+                && let Some(choice) = intro::key_choice(*key, step)
+            {
                 self.intro_choice(choice);
             }
         }
@@ -1047,10 +1150,12 @@ impl App {
         match choice {
             Choice::Next if step + 1 < intro::STEPS => self.intro = Some(step + 1),
             Choice::Back => self.intro = Some(step.saturating_sub(1)),
+            Choice::Pick(keymap) => self.intro_pick = keymap,
             Choice::Next | Choice::Close => {
                 self.intro = None;
                 self.intro_seen = true;
-                self.mark_dirty();
+                // Skipping keeps the pick, which starts as Standard.
+                self.set_keymap(self.intro_pick);
             }
         }
     }
@@ -1309,7 +1414,7 @@ impl App {
         self.update_notice(ui);
         let version = ui
             .add(
-                egui::Label::new(egui::RichText::new(format!("alpha {}", intro::VERSION)).small().color(theme::MUTED))
+                egui::Label::new(egui::RichText::new(intro::version_label()).small().color(theme::MUTED))
                     .sense(Sense::click()),
             )
             .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/huckit/issues\nRight-click for updates.");
@@ -1352,7 +1457,7 @@ impl App {
                 self.toggle_prompts();
             }
             if ui.small_button("intro").on_hover_text("Show the first-run intro again").clicked() {
-                self.intro = Some(0);
+                self.show_intro();
             }
         });
     }
@@ -1725,7 +1830,35 @@ impl App {
             let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         }
-        let painter = ui.painter_at(rect);
+        // Help and Preferences, always at the top right. Added after the drag
+        // area, so they get the clicks.
+        let size = Vec2::splat(HEADER_HEIGHT - 6.0);
+        let help_rect = Rect::from_center_size(Pos2::new(rect.right() - PAD - size.x / 2.0, rect.center().y), size);
+        let prefs_rect = help_rect.translate(Vec2::new(-size.x - 2.0, 0.0));
+        let help_hit = ui
+            .interact(help_rect, ui.scope_id().with("help-button"), Sense::click())
+            .on_hover_text("Help  ⌘/");
+        let prefs_hit = ui
+            .interact(prefs_rect, ui.scope_id().with("prefs-button"), Sense::click())
+            .on_hover_text("Preferences  ⌘,");
+        for (hit, r) in [(&help_hit, help_rect), (&prefs_hit, prefs_rect)] {
+            if hit.hovered() {
+                ui.painter().rect_filled(r, 5.0, theme::SIDEBAR_HOVER);
+            }
+        }
+        let color = |hit: &egui::Response| if hit.hovered() { theme::TEXT } else { theme::MUTED };
+        help::draw_help_icon(ui.painter(), help_rect.center(), color(&help_hit));
+        help::draw_prefs_icon(ui.painter(), prefs_rect.center(), color(&prefs_hit));
+        if help_hit.clicked() {
+            self.toggle_help();
+        }
+        if prefs_hit.clicked() {
+            self.toggle_prefs();
+        }
+
+        let mut text_area = rect;
+        text_area.max.x = prefs_rect.left() - PAD;
+        let painter = ui.painter_at(text_area);
         let Some(tab) = self.active_tab() else { return };
         let mut text = state::tildify(&tab.cwd);
         if let Some(parent) = tab.forked_from.as_deref() {
@@ -2113,7 +2246,7 @@ impl eframe::App for App {
         });
 
         if let Some(step) = self.intro
-            && let Some(choice) = intro::show(&ctx, step)
+            && let Some(choice) = intro::show(&ctx, step, self.intro_pick)
         {
             self.intro_choice(choice);
         }
