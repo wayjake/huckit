@@ -34,15 +34,22 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Programs you run in Huckit, such as Claude Code's voice mode, can use the microphone.</string>
 </dict>
 </plist>
 PLIST
 
+# macOS asks the user about the microphone on behalf of the app that owns the
+# process, so a program in a tab (Claude Code's voice mode) needs Huckit to
+# carry NSMicrophoneUsageDescription above; without it access is refused with
+# no prompt. The hardened runtime also needs the audio-input entitlement.
+#
 # With DEVELOPER_ID set, sign with that Developer ID Application identity and
 # the hardened runtime, which notarization requires. Otherwise use an ad-hoc
 # signature so macOS runs a locally built bundle without complaint.
 if [ -n "${DEVELOPER_ID:-}" ]; then
-  codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$BUNDLE"
+  codesign --force --options runtime --timestamp --entitlements scripts/huckit.entitlements \
+    --sign "$DEVELOPER_ID" "$BUNDLE"
   codesign --verify --strict --verbose=2 "$BUNDLE" >/dev/null 2>&1
   echo "Signed $BUNDLE with $DEVELOPER_ID"
 else
