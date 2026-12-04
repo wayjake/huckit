@@ -15,7 +15,7 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand,
 };
 
-use crate::claude::{self, AgentStatus, ClaudeLaunch};
+use crate::claude::{self, Activity, AgentStatus, ClaudeLaunch};
 use crate::dialog::{self, Outcome};
 use crate::help::{self, Help};
 use crate::input::{self, MouseButton};
@@ -95,6 +95,11 @@ struct Tab {
     status: Option<AgentStatus>,
     status_at: Option<SystemTime>,
     status_message: Option<String>,
+    /// The tool Claude is running right now, while it runs one.
+    activity: Option<Activity>,
+    /// Background work still going after Claude's turn ended: subagents,
+    /// shells, monitors, loops.
+    background: Vec<Activity>,
     /// Something happened while you were looking elsewhere.
     unseen: bool,
     title: Option<String>,
@@ -124,6 +129,31 @@ impl Tab {
             Some(dir) if self.claude_live() => dir,
             _ => &self.cwd,
         }
+    }
+
+    /// Claude's turn is over but it left work running in the background.
+    fn backgrounded(&self) -> bool {
+        self.claude_live() && !self.background.is_empty() && self.status != Some(AgentStatus::Busy)
+    }
+
+    /// What the sidebar shows beside the name: the tool running now, or the
+    /// kinds of background work ("2 agents · loop").
+    fn activity_tag(&self) -> Option<String> {
+        if !self.claude_live() {
+            return None;
+        }
+        if self.status == Some(AgentStatus::Busy) {
+            return self.activity.as_ref().map(|a| a.kind.clone());
+        }
+        let mut kinds: Vec<(&str, usize)> = Vec::new();
+        for a in &self.background {
+            match kinds.iter_mut().find(|(k, _)| *k == a.kind) {
+                Some((_, n)) => *n += 1,
+                None => kinds.push((&a.kind, 1)),
+            }
+        }
+        let shown: Vec<String> = kinds.iter().take(2).map(|(k, n)| if *n > 1 { format!("{n} {k}s") } else { k.to_string() }).collect();
+        (!shown.is_empty()).then(|| shown.join(" · "))
     }
 
     fn label(&self) -> String {
@@ -497,6 +527,8 @@ impl App {
             status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
             status_at: None,
             status_message: None,
+            activity: None,
+            background: Vec::new(),
             unseen: false,
             title: None,
             expanded: true,
@@ -1023,6 +1055,8 @@ impl App {
                     tab.unseen = true;
                 }
                 tab.status = Some(hook.status);
+                tab.activity = hook.activity;
+                tab.background = hook.background;
             }
 
             // A tab moves with its shell's cd, and with Claude into a worktree.
@@ -1088,7 +1122,7 @@ impl App {
                 let active = if self.active == Some(id) { " (active)" } else { "" };
                 let log = self.prompt_logs.get(&id);
                 out.push_str(&format!(
-                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={} worktree={:?}\n",
+                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={} worktree={:?} activity={:?} background={:?}\n",
                     state::folder_name(&folder),
                     tab.label(),
                     tab.name,
@@ -1103,6 +1137,8 @@ impl App {
                     log.and_then(|l| l.effort.as_deref()),
                     tab.here().display(),
                     tab.worktree.as_deref().map(state::folder_name),
+                    tab.activity_tag(),
+                    tab.background.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
                 ));
                 out.push_str(&tab.session.screen_text());
             }
@@ -1512,8 +1548,18 @@ impl App {
                         .map(|l| l.prompts.iter().enumerate().filter(|(_, p)| !is_inherited(p, forked_at)).collect())
                         .unwrap_or_default();
                     let prompts = log.filter(|_| !own.is_empty());
-                    // Leave room on the right for the unseen dot and the prompt count.
-                    let right = 8.0 + if tab.unseen { s(14.0) } else { 0.0 } + if prompts.is_some() && !tab.expanded { s(20.0) } else { 0.0 };
+                    // Leave room on the right for the unseen dot, the prompt
+                    // count, and what Claude is busy with.
+                    let mut right = 8.0 + if tab.unseen { s(14.0) } else { 0.0 } + if prompts.is_some() && !tab.expanded { s(20.0) } else { 0.0 };
+                    if let Some(tag) = tab.activity_tag() {
+                        let galley = painter.layout_no_wrap(tag, FontId::proportional(s(10.5)), theme::MUTED);
+                        // Never more than a third of the row, so the name still shows.
+                        if galley.size().x < (width - s(34.0)) / 3.0 {
+                            let pos = Pos2::new(rect.right() - right - galley.size().x, rect.center().y - galley.size().y / 2.0);
+                            painter.galley(pos, galley.clone(), theme::MUTED);
+                            right += galley.size().x + s(8.0);
+                        }
+                    }
                     let mut job = egui::text::LayoutJob::single_section(
                         tab.label(),
                         egui::TextFormat::simple(FontId::proportional(s(12.5)), text_color),
@@ -1828,7 +1874,8 @@ impl App {
 
     /// The update offer above the footer buttons, while there is one.
     fn update_notice(&mut self, ui: &mut egui::Ui) {
-        let busy = self.tabs.iter().filter(|t| t.status == Some(AgentStatus::Busy)).count();
+        // Background work dies with a restart too.
+        let busy = self.tabs.iter().filter(|t| t.status == Some(AgentStatus::Busy) || t.backgrounded()).count();
         let phase = self.updater.phase.clone();
         let (release, title, detail): (Option<update::Release>, String, Option<String>) = match &phase {
             Phase::Downloading(r) => (None, format!("Downloading {}…", r.version), None),
@@ -2625,7 +2672,7 @@ impl eframe::App for App {
 
         self.update_window_title(&ctx);
 
-        let busy = self.tabs.iter().any(|t| t.status == Some(AgentStatus::Busy));
+        let busy = self.tabs.iter().any(|t| t.status == Some(AgentStatus::Busy) || t.backgrounded());
         ctx.request_repaint_after(if busy { Duration::from_millis(120) } else { POLL_EVERY });
     }
 
@@ -2692,6 +2739,8 @@ fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
     match tab.status {
         _ if !tab.claude_running && tab.kind == TabKind::Shell => ("✻".into(), theme::MUTED),
         Some(AgentStatus::Busy) => (SPINNER[(now * 10.0) as usize % SPINNER.len()].into(), theme::BUSY),
+        // Its turn ended, but work it started is still going: a slower, dimmer spinner.
+        _ if tab.backgrounded() => (SPINNER[(now * 4.0) as usize % SPINNER.len()].into(), theme::BUSY.gamma_multiply(0.55)),
         Some(AgentStatus::NeedsInput) => ("◆".into(), theme::NEEDS_INPUT),
         Some(AgentStatus::Done) if tab.unseen => ("✓".into(), theme::DONE),
         Some(AgentStatus::Ended) => ("✻".into(), theme::MUTED),
@@ -2802,6 +2851,19 @@ fn tab_tooltip(tab: &Tab) -> String {
     }
     if let Some(msg) = &tab.status_message {
         lines.push(msg.clone());
+    }
+    let describe = |a: &Activity| match &a.detail {
+        Some(detail) => format!("{} · {detail}", a.kind),
+        None => a.kind.clone(),
+    };
+    if tab.status == Some(AgentStatus::Busy)
+        && let Some(a) = &tab.activity
+    {
+        lines.push(format!("Now: {}", describe(a)));
+    }
+    if tab.backgrounded() {
+        lines.push("Still going in the background:".into());
+        lines.extend(tab.background.iter().map(|a| format!("  {}", describe(a))));
     }
     lines.join("\n")
 }

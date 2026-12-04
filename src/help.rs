@@ -169,7 +169,8 @@ fn basics(ui: &mut egui::Ui) {
     keys(
         ui,
         &[
-            (spinner, "Claude is working."),
+            (spinner, "Claude is working. The tag beside the name says on what: bash, agent, edit…"),
+            ("⠋ dim", "Its turn is over, but work it started is still running: background shells, subagents, monitors, or a loop. The tag says which; hover for details."),
             ("◆", "Claude is waiting on you: a permission prompt, or a question."),
             ("✓", "Claude finished while you were in another tab."),
             ("✻", "Claude is idle."),
