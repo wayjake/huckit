@@ -8,6 +8,7 @@ folders and Claude Code sessions. See README.md for features and the module map.
 - `cargo build --release`: a cold build takes about 40 s and an incremental one about 7 s. Dependencies are optimized even in dev builds (see `Cargo.toml`), so `cargo run` is usable too.
 - `cargo test`: unit tests plus headless PTY tests in `src/session.rs`. These tests spawn `/bin/zsh -f`.
 - `scripts/install-app.sh`: builds and installs `/Applications/Huckit.app`, with an ad-hoc signature. The icon is drawn by `scripts/make-icon.py` and committed as `assets/AppIcon.icns`. Both this and the release use `scripts/bundle-app.sh`.
+- Every release needs a `CHANGELOG.md` entry for its version, at the top, written for users. The app builds it in and shows it on the first launch of that version; `cargo test` fails if the newest entry isn't the version in `Cargo.toml`. The GitHub release notes can reuse it.
 - `scripts/make-dmg.sh`: the arm64 release image, `target/release-dist/Huckit-<version>-arm64.dmg`. The window art comes from `scripts/make-dmg-background.swift` (committed as `assets/dmg-background.tiff`) and the Finder layout from `scripts/dmg-settings.py` (dmgbuild, no Finder needed). By default the image is ad-hoc signed; a release sets `DEVELOPER_ID` (the Developer ID Application identity) and `NOTARY_PROFILE=huckit` (a notarytool keychain profile) to sign and notarize it. Keep the version in `Cargo.toml` in step with the GitHub release tag.
 - Releasing: the in-app updater (`src/update.rs`) finds a release by its tag `v<version>`, then needs a published, non-draft release on that tag with a `*-arm64.dmg` asset. GitHub's `digest` for that asset is checked before installing, and the app's `CFBundleVersion` must equal the tag's version. It reads the tags list and the lookup by tag, not the releases list: anonymous `GET /releases` was still missing alpha.2 an hour after it was published.
 - `HUCKIT_TEST_UPDATE_CHECK=1 cargo test live_check -- --nocapture` asks the real GitHub what an alpha.1 build would be offered.
@@ -28,6 +29,8 @@ HUCKIT_BACKGROUND=1 HUCKIT_DATA_DIR="$D" DISABLE_AUTO_UPDATE=true ./target/debug
 touch "$D/snapshot.request"   # picked up on the next poll (≤400 ms)
 # then read $D/snapshot.png (the window) and $D/snapshot.txt (each tab's screen text + state)
 ```
+
+A data folder whose `state.json` has no `"seen_version"` matching the build opens What's new on launch, so a test that doesn't want it should write one, such as `{"intro_seen":true,"keymap":"standard","seen_version":"<version>","tabs":[]}`.
 
 This works even when the window is covered. `HUCKIT_BACKGROUND=1` opens the window without bringing Huckit to the front, so a test copy doesn't take the user's focus or keyboard. Use it for every test launch. With `open`, pass `-g` and `--env HUCKIT_BACKGROUND=1`.
 
