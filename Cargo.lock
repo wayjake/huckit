@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "huckit"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "alacritty_terminal",
  "eframe",

@@ -40,6 +40,7 @@ pub enum Outcome {
     Close,
     Intro,
     Prefs,
+    WhatsNew,
 }
 
 pub fn show(ctx: &egui::Context, help: &mut Help, keymap: Keymap) -> Outcome {
@@ -108,6 +109,9 @@ pub fn show(ctx: &egui::Context, help: &mut Help, keymap: Keymap) -> Outcome {
             }
             if ui.button("Preferences…  ⌘,").clicked() {
                 outcome = Outcome::Prefs;
+            }
+            if ui.button("What's new").clicked() {
+                outcome = Outcome::WhatsNew;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(

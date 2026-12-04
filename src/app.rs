@@ -15,6 +15,7 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand,
 };
 
+use crate::changelog;
 use crate::claude::{self, Activity, AgentStatus, ClaudeLaunch};
 use crate::dialog::{self, Outcome};
 use crate::help::{self, Help};
@@ -206,6 +207,8 @@ enum Dialog {
     Help(Help),
     /// The editor's keys and update checks (⌘,).
     Prefs,
+    /// The release notes, at entry `at` (newest first).
+    WhatsNew { entries: Vec<changelog::Entry>, at: usize },
     /// What to call a new worktree for Claude in the repo at `repo` (⌘⇧E).
     Worktree { repo: PathBuf, text: String },
     /// Whether to remove a worktree of `repo`, closing `tabs` (the ones in it).
@@ -254,6 +257,8 @@ pub struct App {
     intro: Option<usize>,
     /// Whether the intro was dismissed before. Saved in state.json.
     intro_seen: bool,
+    /// The version whose What's new was last shown. Saved in state.json.
+    seen_version: Option<String>,
     updater: Updater,
     /// Look for new releases in the background.
     check_updates: bool,
@@ -359,6 +364,7 @@ impl App {
             flash: None,
             intro: None,
             intro_seen: false,
+            seen_version: None,
             updater: Updater::new(),
             check_updates: true,
             confirm_restart: false,
@@ -388,6 +394,7 @@ impl App {
     fn restore(&mut self, saved: Saved) {
         self.show_prompts = saved.show_prompts;
         self.intro_seen = saved.intro_seen;
+        self.seen_version = saved.seen_version.clone();
         self.check_updates = saved.check_updates.unwrap_or(true);
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
@@ -755,6 +762,34 @@ impl App {
         self.dialog = Some(dialog);
     }
 
+    /// What's new, at this version's notes (or the newest, if it has none).
+    fn show_whats_new(&mut self) {
+        let entries = changelog::entries();
+        let at = changelog::index_of(&entries, update::VERSION);
+        self.dialog = None;
+        self.open_dialog(Dialog::WhatsNew { entries, at });
+    }
+
+    /// The first time this version runs (after an update or an install),
+    /// show what's new in it, once the intro and any dialog are out of the way.
+    fn whats_new_on_first_run(&mut self, ctx: &egui::Context) {
+        if self.seen_version.as_deref() == Some(update::VERSION) || self.intro.is_some() || self.dialog.is_some() {
+            return;
+        }
+        // Not on a frame with a key down: the Enter that closed the intro
+        // would close this too.
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))) {
+            ctx.request_repaint();
+            return;
+        }
+        self.seen_version = Some(update::VERSION.to_string());
+        self.mark_dirty();
+        let entries = changelog::entries();
+        if entries.iter().any(|e| e.version == update::VERSION) {
+            self.show_whats_new();
+        }
+    }
+
     /// Opens Help, or closes it when it's already open (⌘/).
     fn toggle_help(&mut self) {
         if matches!(self.dialog, Some(Dialog::Help(_))) {
@@ -810,6 +845,15 @@ impl App {
                     return;
                 }
                 help::Outcome::Prefs => open = Dialog::Prefs,
+                help::Outcome::WhatsNew => {
+                    let entries = changelog::entries();
+                    let at = changelog::index_of(&entries, update::VERSION);
+                    open = Dialog::WhatsNew { entries, at };
+                }
+            },
+            Dialog::WhatsNew { entries, at } => match changelog::show(ctx, entries, at) {
+                changelog::Outcome::Open => {}
+                changelog::Outcome::Close => return,
             },
             Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates) {
                 prefs::Outcome::Open => {}
@@ -1153,6 +1197,7 @@ impl App {
             Some(Dialog::Name { tab, text, fork }) => format!("name tab={tab} fork={fork} text={text:?}"),
             Some(Dialog::Help(h)) => format!("help page={:?} keys={:?}", h.page, h.keys),
             Some(Dialog::Prefs) => "prefs".to_string(),
+            Some(Dialog::WhatsNew { entries, at }) => format!("whats-new {}", entries.get(*at).map_or("", |e| e.version.as_str())),
             Some(Dialog::Worktree { repo, text }) => format!("worktree repo={} text={text:?}", repo.display()),
             Some(Dialog::RemoveWorktree { wt, changes, tabs, branch, .. }) => {
                 format!("remove-worktree {} changes={changes} tabs={} branch={branch}", wt.name(), tabs.len())
@@ -1205,6 +1250,7 @@ impl App {
             font_size: Some(self.font_size),
             sidebar_zoom: Some(self.sidebar_zoom),
             prompts_zoom: Some(self.prompts_zoom),
+            seen_version: self.seen_version.clone(),
         });
         self.dirty_since = None;
     }
@@ -1831,7 +1877,11 @@ impl App {
                     .sense(Sense::click()),
             )
             .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/huckit/issues\nRight-click for updates.");
+        let mut whats_new = false;
         version.context_menu(|ui| {
+            if ui.button("What's new").clicked() {
+                whats_new = true;
+            }
             if ui.button("Check for updates now").clicked() {
                 self.updater.dismissed = None;
                 self.updater.check_now();
@@ -1840,6 +1890,9 @@ impl App {
                 self.mark_dirty();
             }
         });
+        if whats_new {
+            self.show_whats_new();
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.small_button("+ shell").on_hover_text("New shell here  ⌘T").clicked() {
@@ -2700,6 +2753,7 @@ impl eframe::App for App {
         {
             self.intro_choice(choice);
         }
+        self.whats_new_on_first_run(&ctx);
         self.show_dialog(&ctx);
 
         self.update_window_title(&ctx);

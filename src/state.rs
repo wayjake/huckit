@@ -41,6 +41,10 @@ pub struct Saved {
     /// The same for the ⌘P panel.
     #[serde(default)]
     pub prompts_zoom: Option<f32>,
+    /// The version whose What's new was last shown. A different one (an
+    /// update, or a first install) shows it again.
+    #[serde(default)]
+    pub seen_version: Option<String>,
 }
 
 /// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.

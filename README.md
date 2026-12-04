@@ -269,6 +269,11 @@ renderer the conversation is in the scrollback, which is searched directly.
 A prompt can't be found if `/compact` has folded it away, or if Claude
 shows it differently from how it's stored (a large paste, for example).
 
+**What's new.** The release notes in [CHANGELOG.md](CHANGELOG.md) are built
+into the app. The first time a version runs, after an update or a fresh
+install (after the intro), it opens its own entry; ← and → step through the
+older ones. Help and the version label's right-click menu open it again.
+
 **Restore.** Open tabs are saved to
 `~/Library/Application Support/Huckit/state.json`. Tabs that were running
 Claude come back with `claude --resume <id>`.
