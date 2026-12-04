@@ -31,6 +31,16 @@ pub struct Saved {
     /// The editor's keys. None until you've been asked, in the intro.
     #[serde(default)]
     pub keymap: Option<Keymap>,
+    /// The terminal's font size in points (⌘= / ⌘- over the terminal).
+    #[serde(default)]
+    pub font_size: Option<f32>,
+    /// How much bigger the sidebar is drawn than normal, 1.0 being normal
+    /// (⌘= / ⌘- over the sidebar).
+    #[serde(default)]
+    pub sidebar_zoom: Option<f32>,
+    /// The same for the ⌘P panel.
+    #[serde(default)]
+    pub prompts_zoom: Option<f32>,
 }
 
 /// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.

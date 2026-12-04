@@ -1,7 +1,9 @@
 //! Choosing a folder for a new tab. With nothing typed, the list shows recent
 //! folders, then your home folder and what's in it. Typing filters by name.
-//! A query that starts with `/` or `~` is a path instead, and lists the
-//! folders inside the one it names, the way a shell completes.
+//! A query that starts with `/` or `~`, or has a `/` in it, is a path
+//! instead, and lists the folders inside the one it names, the way a shell
+//! completes. `Desktop/site` is read from home, and `huckit/src` from a
+//! folder called huckit that the list already knows, if home has none.
 //!
 //! Only folders you've worked in, their siblings, and `~` itself are read on
 //! open. Reading anything else (`~/Documents`, `~/Desktop`) waits until you
@@ -122,10 +124,23 @@ impl Picker {
             self.home.join(rest)
         } else if query.starts_with('/') {
             PathBuf::from(query)
+        } else if let Some((first, rest)) = query.split_once('/') {
+            // `Desktop/site`: from home, or else from a known folder named
+            // `first` (`huckit/src`).
+            let known = || {
+                self.recent.iter().chain(&self.pool).find(|p| {
+                    p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(first))
+                })
+            };
+            let base = match self.home.join(first) {
+                dir if dir.is_dir() => dir,
+                dir => known().cloned().unwrap_or(dir),
+            };
+            base.join(rest)
         } else {
             return None;
         };
-        Some(path.components().collect())
+        Some(true_case(&path.components().collect::<PathBuf>()))
     }
 
     fn list(&self, query: &str) -> Vec<Entry> {
@@ -223,6 +238,30 @@ fn list_dirs(dir: &Path, hidden: bool) -> Vec<PathBuf> {
     dirs
 }
 
+/// `path` with each folder spelled the way it is on disk, so `~/desktop`
+/// shows as `~/Desktop` (the Mac's disk ignores case, so both open). Parts
+/// that don't exist, or a folder that can't be read, are left as typed.
+fn true_case(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        let typed = part.as_os_str();
+        let on_disk = match part {
+            std::path::Component::Normal(_) if !out.join(typed).exists() || out.as_os_str().is_empty() => None,
+            std::path::Component::Normal(_) => std::fs::read_dir(&out).ok().and_then(|entries| {
+                let typed = typed.to_string_lossy();
+                let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+                if names.iter().any(|n| *n == *typed) {
+                    return None;
+                }
+                names.into_iter().find(|n| n.to_string_lossy().eq_ignore_ascii_case(&typed))
+            }),
+            _ => None,
+        };
+        out.push(on_disk.as_deref().unwrap_or(typed));
+    }
+    out
+}
+
 /// Puts `dir` at the front of a most-recent-first list, keeping `max`.
 pub fn remember(recent: &mut Vec<PathBuf>, dir: &Path, max: usize) {
     recent.retain(|p| p != dir);
@@ -300,6 +339,31 @@ mod tests {
         p.query = "~/.h".into();
         p.refresh();
         assert_eq!(shown(&p), ["~/.hidden"]);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn paths_without_tilde_start_at_home() {
+        let home = home();
+        std::fs::create_dir_all(home.join("Work/gamma/src")).unwrap();
+        let mut p = Picker::new(vec![home.join("Work/gamma")], home.clone());
+        // No Tab needed: a path typed in full resolves.
+        p.query = "Work/alpha".into();
+        p.refresh();
+        assert_eq!(shown(&p), ["~/Work/alpha"]);
+        assert_eq!(p.chosen(), Some(home.join("Work/alpha")));
+        // Shown the way it's spelled on disk.
+        p.query = "work/".into();
+        p.refresh();
+        assert_eq!(shown(&p)[0], "~/Work");
+        // A folder home doesn't have, but the list knows by name.
+        p.query = "gamma/s".into();
+        p.refresh();
+        assert_eq!(shown(&p), ["~/Work/gamma/src"]);
+        p.query = "Work/nope/deeper".into();
+        p.refresh();
+        assert!(p.entries.is_empty());
+        assert_eq!(p.chosen(), None);
         let _ = std::fs::remove_dir_all(home);
     }
 
