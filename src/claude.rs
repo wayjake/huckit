@@ -7,7 +7,9 @@
 //! payload to `<hooks dir>/<tab uuid>.<Event>.json`, with the tab found through
 //! the `HUCKIT_TAB_ID` env var that every tab's shell inherits. That tells us
 //! the live session ID (it changes on `/clear`) and whether Claude is working,
-//! finished, or waiting on the user.
+//! finished, or waiting on the user. PreToolUse says what it's doing right
+//! now, and Stop lists the background work (subagents, shells, monitors,
+//! loops) still going after its turn ends.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,9 +20,10 @@ pub const TAB_ENV: &str = "HUCKIT_TAB_ID";
 pub const HOOKS_ENV: &str = "HUCKIT_HOOKS";
 
 /// Hook events we listen to, and what each one means for the tab.
-const EVENTS: [(&str, AgentStatus); 6] = [
+const EVENTS: [(&str, AgentStatus); 7] = [
     ("SessionStart", AgentStatus::Idle),
     ("UserPromptSubmit", AgentStatus::Busy),
+    ("PreToolUse", AgentStatus::Busy),
     ("PostToolUse", AgentStatus::Busy),
     ("Stop", AgentStatus::Done),
     ("Notification", AgentStatus::NeedsInput),
@@ -135,25 +138,115 @@ pub struct HookState {
     /// Claude's own working folder. It differs from the shell's after
     /// `claude --worktree`, which moves Claude into the new worktree.
     pub cwd: Option<PathBuf>,
+    /// The tool Claude is running, while it runs one.
+    pub activity: Option<Activity>,
+    /// What's still running in the background since the turn ended.
+    pub background: Vec<Activity>,
     pub changed_at: SystemTime,
+}
+
+/// Something Claude is doing: a short `kind` for the sidebar ("bash",
+/// "agent", "loop") and what exactly, for its tooltip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub kind: String,
+    pub detail: Option<String>,
+}
+
+impl Activity {
+    /// From a PreToolUse payload.
+    fn tool(payload: &Value) -> Option<Activity> {
+        let name = payload.get("tool_name")?.as_str()?;
+        let input = payload.get("tool_input").unwrap_or(&Value::Null);
+        let field = |key: &str| input.get(key).and_then(Value::as_str).map(first_line).filter(|s| !s.is_empty());
+        let file = || field("file_path").or_else(|| field("notebook_path")).map(|p| crate::state::folder_name(Path::new(&p)));
+        let (kind, detail) = match name {
+            "Bash" => ("bash", field("description").or_else(|| field("command"))),
+            "Agent" | "Task" => {
+                let what = field("description");
+                let who = field("subagent_type");
+                ("agent", match (who, what) {
+                    (Some(who), Some(what)) => Some(format!("{who}: {what}")),
+                    (who, what) => who.or(what),
+                })
+            }
+            "Monitor" => ("monitor", field("description").or_else(|| field("command"))),
+            "Workflow" => ("workflow", field("description").or_else(|| field("name"))),
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => ("edit", file()),
+            "Read" => ("read", file()),
+            "Grep" | "Glob" => ("search", field("pattern")),
+            "WebFetch" => ("web", field("url")),
+            "WebSearch" => ("web", field("query")),
+            n if n.starts_with("mcp__") => ("mcp", Some(n.trim_start_matches("mcp__").replace("__", " · "))),
+            n => return Some(Activity { kind: n.to_lowercase(), detail: None }),
+        };
+        Some(Activity { kind: kind.into(), detail })
+    }
+
+    /// The running `background_tasks` and the `session_crons` of a Stop
+    /// payload.
+    fn background(payload: &Value) -> Vec<Activity> {
+        let list = |key: &str| payload.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(first_line).filter(|s| !s.is_empty());
+        let tasks = list("background_tasks").into_iter().filter(|t| matches!(text(t, "status").as_deref(), None | Some("running" | "pending"))).map(|t| {
+            let kind = match text(&t, "type").as_deref() {
+                Some("shell") => "bash".to_string(),
+                Some("subagent") => "agent".to_string(),
+                Some(other) => other.to_string(),
+                None => "task".to_string(),
+            };
+            let what = text(&t, "description").or_else(|| text(&t, "command")).or_else(|| text(&t, "name"));
+            let detail = match (text(&t, "agent_type"), what) {
+                (Some(who), Some(what)) => Some(format!("{who}: {what}")),
+                (who, what) => what.or(who),
+            };
+            Activity { kind, detail }
+        });
+        let crons = list("session_crons").into_iter().map(|c| {
+            let recurring = c.get("recurring").and_then(Value::as_bool).unwrap_or(false);
+            let detail = match (text(&c, "prompt"), text(&c, "schedule")) {
+                (Some(prompt), Some(when)) => Some(format!("{prompt} ({when})")),
+                (prompt, when) => prompt.or(when),
+            };
+            Activity { kind: if recurring { "loop" } else { "wakeup" }.into(), detail }
+        });
+        tasks.chain(crons).collect()
+    }
+}
+
+fn first_line(s: &str) -> String {
+    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line.to_string() }
 }
 
 /// The latest hook event a tab's Claude reported, if any.
 pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
-    let (path, status, changed_at) = EVENTS
+    let events: Vec<(&str, PathBuf, AgentStatus, SystemTime)> = EVENTS
         .iter()
         .filter_map(|(event, status)| {
             let path = dir.join(format!("{tab}.{event}.json"));
             let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-            Some((path, *status, modified))
+            Some((*event, path, *status, modified))
         })
-        .max_by_key(|(_, _, modified)| *modified)?;
-
-    let payload: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+        .collect();
+    let (event, path, status, changed_at) = events.iter().max_by_key(|(_, _, _, modified)| *modified)?.clone();
+    let read = |path: &Path| -> Value {
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+    };
+    let payload = read(&path);
     let text = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_string);
+
+    let activity = if event == "PreToolUse" { Activity::tool(&payload) } else { None };
+    // The last turn's Stop, unless a turn has started since. A Notification
+    // that Claude is idle can come after it, so it needn't be the latest.
+    let stop = events.iter().find(|(e, ..)| *e == "Stop");
+    let turn_over = stop.is_some_and(|(_, _, _, at)| {
+        events.iter().all(|(_, _, s, other)| *s != AgentStatus::Busy || other <= at)
+    });
+    let background = match stop {
+        Some((_, stop_path, ..)) if turn_over && status != AgentStatus::Ended => Activity::background(&read(stop_path)),
+        _ => Vec::new(),
+    };
 
     Some(HookState {
         status,
@@ -161,6 +254,8 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         transcript: text("transcript_path").map(PathBuf::from),
         message: text("message"),
         cwd: text("cwd").map(PathBuf::from),
+        activity,
+        background,
         changed_at,
     })
 }
@@ -254,6 +349,52 @@ mod tests {
         assert!(read_hook_state(&dir, "other").is_none());
         clear_hook_state(&dir, "t");
         assert!(read_hook_state(&dir, "t").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn activity_and_background() {
+        let dir = std::env::temp_dir().join(format!("huckit-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("t.UserPromptSubmit.json"), "{}").unwrap();
+        wait();
+        std::fs::write(
+            dir.join("t.PreToolUse.json"),
+            r#"{"tool_name":"Bash","tool_input":{"command":"cargo test\n--release","description":"Run the tests"}}"#,
+        )
+        .unwrap();
+        let state = read_hook_state(&dir, "t").unwrap();
+        assert_eq!(state.status, AgentStatus::Busy);
+        assert_eq!(state.activity, Some(Activity { kind: "bash".into(), detail: Some("Run the tests".into()) }));
+        assert!(state.background.is_empty());
+
+        wait();
+        std::fs::write(
+            dir.join("t.Stop.json"),
+            r#"{"background_tasks":[
+                {"id":"a","type":"subagent","status":"running","description":"Check hooks","agent_type":"claude-code-guide"},
+                {"id":"b","type":"shell","status":"completed","command":"sleep 1"},
+                {"id":"c","type":"monitor","status":"running","description":"Watch CI"}],
+               "session_crons":[{"id":"d","schedule":"*/5 * * * *","recurring":true,"prompt":"/babysit"}]}"#,
+        )
+        .unwrap();
+        let state = read_hook_state(&dir, "t").unwrap();
+        assert_eq!(state.status, AgentStatus::Done);
+        assert_eq!(state.activity, None);
+        let kinds: Vec<&str> = state.background.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, ["agent", "monitor", "loop"]);
+        assert_eq!(state.background[0].detail.as_deref(), Some("claude-code-guide: Check hooks"));
+        assert_eq!(state.background[2].detail.as_deref(), Some("/babysit (*/5 * * * *)"));
+
+        // Still listed when Claude later says it's idle...
+        wait();
+        std::fs::write(dir.join("t.Notification.json"), r#"{"message":"Claude is waiting for your input"}"#).unwrap();
+        assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
+        // ...but not once a new turn starts.
+        wait();
+        std::fs::write(dir.join("t.UserPromptSubmit.json"), "{}").unwrap();
+        assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

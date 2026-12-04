@@ -204,7 +204,8 @@ fork falls back to `--continue --fork-session`, which forks the most recent
 conversation in that folder.
 
 **Status.** Claude is launched with a `--settings` layer that adds hooks
-(SessionStart, UserPromptSubmit, PostToolUse, Stop, Notification, SessionEnd).
+(SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop, Notification,
+SessionEnd).
 Each hook writes its payload to
 `~/Library/Application Support/Huckit/hooks/<tab>.<event>.json`, with the
 tab found through `HUCKIT_TAB_ID`. The sidebar shows the result:
@@ -212,10 +213,20 @@ tab found through `HUCKIT_TAB_ID`. The sidebar shows the result:
 | Icon | Means |
 |---|---|
 | ⠋ (spinning) | working |
+| ⠋ (dim, slower) | its turn is over, but work it started is still running in the background |
 | ◆ | waiting on you (permission prompt, or idle) |
 | ✓ | finished while you were elsewhere |
 | ✻ | idle |
 | $ | plain shell |
+
+Beside the name, a short tag says what Claude is doing: the tool it's running
+now (`bash`, `agent`, `edit`, `web`, `mcp`…), or after its turn, what it left
+running: background shells, subagents, monitors and workflows, and `/loop`
+loops or scheduled wakeups (`2 agents · loop`). Hover the tab for the details.
+The current tool comes from PreToolUse. The background list comes from the
+`background_tasks` and `session_crons` in Stop's payload. No hook fires when a
+background task finishes, so the list is as of the last turn; Claude usually
+takes another turn when one finishes, which refreshes it.
 
 Hooks also report the live session ID, which changes on `/clear`, so fork
 always forks what's on screen.
