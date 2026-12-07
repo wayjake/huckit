@@ -104,6 +104,10 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_active(!background)
             .with_title("Huckit")
+            // Without an icon, eframe sets its own logo as the Dock icon at
+            // runtime, over the bundle's AppIcon.icns. An empty one tells it
+            // to leave the Dock icon alone.
+            .with_icon(eframe::egui::IconData::default())
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([520.0, 320.0])
             .with_fullsize_content_view(true)
