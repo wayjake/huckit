@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::buffer::{Pos, char_width, display_col};
+use super::changes::{self, Changes, Mark, Status};
 use super::files::{age, human_size};
 use super::highlight::{self, Kind};
 use super::vim::Mode;
@@ -28,6 +29,34 @@ const FOLDER: Color = Color::Rgb(0x7c, 0xc5, 0xff);
 const WARN: Color = Color::Rgb(0xe5, 0xc0, 0x7b);
 const ERROR: Color = Color::Rgb(0xff, 0x7a, 0x85);
 const GOOD: Color = Color::Rgb(0x98, 0xc3, 0x79);
+/// Behind lines changed since the base branch.
+const ADDED_BG: Color = Color::Rgb(0x1a, 0x29, 0x1d);
+const MODIFIED_BG: Color = Color::Rgb(0x2a, 0x26, 0x18);
+
+fn status_color(status: Status) -> Color {
+    match status {
+        Status::Added => GOOD,
+        Status::Modified => WARN,
+        Status::Deleted => ERROR,
+    }
+}
+
+/// The review's changes, once git has said.
+fn review_changes(app: &App) -> Option<&Changes> {
+    app.review.as_ref().and_then(|r| r.changes.as_ref())
+}
+
+/// "vs main · 3 changed", for a header.
+fn review_label(changes: &Changes) -> String {
+    let deleted = changes.deleted();
+    let what = match (changes.files.len() - deleted, deleted) {
+        (0, 0) => "no changes".to_string(),
+        (n, 0) => format!("{n} changed"),
+        (0, d) => format!("{d} deleted"),
+        (n, d) => format!("{n} changed, {d} deleted"),
+    };
+    format!("vs {} · {what}", changes.base.name)
+}
 
 fn kind_style(kind: Kind) -> Style {
     let fg = |r, g, b| Style::new().fg(Color::Rgb(r, g, b));
@@ -137,7 +166,8 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
         }
     }
     let right = format!(
-        "{}{} ",
+        "{}{}{} ",
+        review_changes(app).map(|c| format!("{} · ", review_label(c))).unwrap_or_default(),
         if app.show_hidden { "hidden shown · " } else { "" },
         count_label(&app.listing.entries)
     );
@@ -190,8 +220,13 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
                 put(buf, list.x + 2, y, "..", name_w, base.fg(MUTED));
             }
             Some(e) => {
+                let changes = review_changes(app);
+                let status = changes.and_then(|c| c.status(&e.path));
+                let changed_dir = e.is_dir && changes.is_some_and(|c| c.dirs.contains(&e.path));
                 let (name, style) = if e.is_dir {
                     (format!("{}/", e.name), base.fg(FOLDER).add_modifier(Modifier::BOLD))
+                } else if let Some(status) = status {
+                    (e.name.clone(), base.fg(status_color(status)))
                 } else if current.as_ref() == Some(&e.path) {
                     (e.name.clone(), base.fg(ACCENT))
                 } else if e.name.starts_with('.') {
@@ -199,7 +234,12 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
                 } else {
                     (e.name.clone(), base.fg(TEXT))
                 };
-                put(buf, list.x + 2, y, &ellipsize(&name, name_w as usize), name_w, style);
+                let w = put(buf, list.x + 2, y, &ellipsize(&name, name_w as usize), name_w, style);
+                if let Some(status) = status {
+                    put(buf, list.x + 2 + w + 1, y, status.letter(), name_w.saturating_sub(w + 1), base.fg(status_color(status)));
+                } else if changed_dir {
+                    put(buf, list.x + 2 + w + 1, y, "•", name_w.saturating_sub(w + 1), base.fg(WARN));
+                }
                 let size = if e.is_dir { String::new() } else { human_size(e.size) };
                 let meta = format!("{size:>8}  {:>9}", age(e.modified));
                 let mw = meta.width() as u16;
@@ -215,7 +255,8 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
 
     // Status line.
     let back = app.doc.as_ref().map(|d| format!("  esc back to {}", d.name())).unwrap_or_default();
-    let hints = format!(" ↑↓ move  ↵ open  ← up  type to jump  . hidden{back}  ⌃Q quit");
+    let next = if app.review.is_some() { "  ⌘J next change" } else { "" };
+    let hints = format!(" ↑↓ move  ↵ open  ← up  type to jump  . hidden{next}{back}  ⌃Q quit");
     status_line(app, buf, status, &hints, "");
 }
 
@@ -275,15 +316,22 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     let rel = doc.path.strip_prefix(&app.root).map(|p| p.display().to_string()).unwrap_or_else(|_| tildify(&doc.path));
     let toggle = if show_tree { " files › " } else { " ‹ files " };
     let tw = toggle.width() as u16;
+    let vs = app.review.as_ref().and_then(|r| r.changes.as_ref()).map(|c| format!("  vs {}", c.base.name)).unwrap_or_default();
     let room = header.width.saturating_sub(tw + 4);
     let mut x = header.x + 1;
     let pw = put(buf, x, header.y, &ellipsize(&rel, room as usize), room, Style::new().fg(TEXT).bg(BAR).add_modifier(Modifier::BOLD));
     app.hit.header_path = Rect::new(x, header.y, pw, 1);
     x += pw;
     if doc.buffer.dirty() {
-        put(buf, x, header.y, " ●", 2, Style::new().fg(ACCENT).bg(BAR));
+        x += put(buf, x, header.y, " ●", 2, Style::new().fg(ACCENT).bg(BAR));
     } else if doc.read_only.is_some() {
-        put(buf, x, header.y, " read-only", 10, Style::new().fg(MUTED).bg(BAR));
+        x += put(buf, x, header.y, " read-only", 10, Style::new().fg(MUTED).bg(BAR));
+    }
+    // What the marks compare with, so a wrong guess shows.
+    let before_toggle = (header.x + header.width).saturating_sub(tw + 1);
+    let left = if show_tree { tree.x.saturating_sub(1) } else { before_toggle };
+    if !vs.is_empty() && x + (vs.width() as u16) < left {
+        put(buf, x, header.y, &vs, vs.width() as u16, Style::new().fg(MUTED).bg(BAR));
     }
     if show_tree {
         let root = app.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
@@ -298,6 +346,7 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     let sel = app.vim.as_ref().and_then(|v| v.selection(&doc.buffer)).or(doc.buffer.selection());
     let query = app.find.clone().filter(|q| !q.is_empty());
     let read_only_empty = doc.read_only.is_some() && doc.buffer.lines.len() == 1 && doc.buffer.lines[0].is_empty();
+    let hunks = app.review.as_ref().map(|r| r.hunks.as_slice()).unwrap_or_default();
     for row in 0..text_h {
         let i = doc.scroll_y + row;
         let y = text.y + row as u16;
@@ -305,8 +354,31 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
             break;
         }
         let num = format!("{:>w$} ", i + 1, w = gutter as usize - 2);
-        let num_style = if i == cursor.line { Style::new().fg(TEXT) } else { Style::new().fg(FAINT) };
+        let mark = changes::mark(hunks, i, lines);
+        let num_style = match mark {
+            _ if i == cursor.line => Style::new().fg(TEXT),
+            Some(Mark::Added) => Style::new().fg(GOOD),
+            Some(Mark::Modified) => Style::new().fg(WARN),
+            _ => Style::new().fg(FAINT),
+        };
         put(buf, text.x, y, &num, gutter, num_style);
+        // The mark sits in the space after the number.
+        let (bar, bar_color) = match mark {
+            Some(Mark::Added) => ("▎", GOOD),
+            Some(Mark::Modified) => ("▎", WARN),
+            Some(Mark::RemovedAbove) => ("▔", ERROR),
+            Some(Mark::RemovedBelow) => ("▁", ERROR),
+            None => ("", FAINT),
+        };
+        put(buf, text.x + gutter - 2, y, bar, 1, Style::new().fg(bar_color));
+        let tint = match mark {
+            Some(Mark::Added) => Some(ADDED_BG),
+            Some(Mark::Modified) => Some(MODIFIED_BG),
+            _ => None,
+        };
+        if let Some(bg) = tint {
+            fill(buf, Rect::new(text.x + gutter, y, text_w as u16, 1), bg);
+        }
         let state = doc.state_at(i);
         let line = &doc.buffer.lines[i];
         let (spans, _) = highlight::line(doc.lang, line, state);
@@ -346,8 +418,21 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
             fill(buf, Rect::new(tree.x, y, tree.width, 1), bg);
             let marker = if !r.is_dir { "  " } else if r.expanded { "▾ " } else { "▸ " };
             let label = format!("{}{marker}{}", "  ".repeat(r.depth), r.name);
+            let changes = app.review.as_ref().and_then(|r| r.changes.as_ref());
+            let status = changes.and_then(|c| c.status(&r.path));
+            let changed_dir = r.is_dir && changes.is_some_and(|c| c.dirs.contains(&r.path));
+            // The status letter (or a dot for a folder with changes) at the right edge.
+            let flag = match status {
+                Some(s) => Some((s.letter(), status_color(s))),
+                None if changed_dir => Some(("•", WARN)),
+                None => None,
+            };
+            let flag_w = if flag.is_some() { 2 } else { 0 };
             let style = if r.is_dir {
                 Style::new().fg(FOLDER)
+            } else if let Some(s) = status {
+                let st = Style::new().fg(status_color(s));
+                if current { st.add_modifier(Modifier::BOLD) } else { st }
             } else if current {
                 Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
             } else if r.name.starts_with('.') {
@@ -355,7 +440,11 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
             } else {
                 Style::new().fg(TEXT)
             };
-            put(buf, tree.x + 1, y, &ellipsize(&label, tree.width as usize - 1), tree.width - 1, style.bg(bg));
+            let room = tree.width.saturating_sub(1 + flag_w);
+            put(buf, tree.x + 1, y, &ellipsize(&label, room as usize), room, style.bg(bg));
+            if let Some((letter, color)) = flag {
+                put(buf, tree.x + tree.width - 2, y, letter, 1, Style::new().fg(color).bg(bg));
+            }
         }
     }
 
@@ -372,10 +461,11 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
         Some(p) => format!("{p}   {pos}"),
         None => pos,
     };
+    let next = if app.review.is_some() { "  ⌘J next change" } else { "" };
     let hints = match app.vim.as_ref() {
-        None => " ⌃S save  ⌃F find  ⌃Z undo  ⌃B files  ⌃W close  ⌃Q quit".to_string(),
+        None => format!(" ⌃S save  ⌃F find  ⌃Z undo{next}  ⌃B files  ⌃W close  ⌃Q quit"),
         Some(v) => match v.mode {
-            Mode::Normal => format!(" {}   i insert  v select  :w save  :q quit  / find  u undo  ⌘B files", v.mode_label()),
+            Mode::Normal => format!(" {}   i insert  v select  :w save  :q quit  / find  u undo{next}  ⌘B files", v.mode_label()),
             Mode::Insert => format!(" {}   esc Normal mode  ⌘S save", v.mode_label()),
             _ => format!(" {}   d delete  y copy  c change  > indent  esc cancel", v.mode_label()),
         },

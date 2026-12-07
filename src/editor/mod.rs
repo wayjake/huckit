@@ -8,6 +8,7 @@
 //! `input::encode_super`). In other terminals the ⌃ versions work.
 
 pub mod buffer;
+mod changes;
 mod doc;
 mod files;
 mod highlight;
@@ -30,6 +31,7 @@ use ratatui::crossterm::{cursor, execute, terminal};
 use ratatui::layout::Rect;
 
 use buffer::{EditKind, Pos};
+use changes::{Changes, Hunk, Update, Watcher};
 use doc::Doc;
 use files::{Listing, Tree};
 use vim::{Action, Env, Vim};
@@ -80,11 +82,20 @@ fn start_watchdog() {
 /// `huckit edit [path]`. Returns the process exit code.
 pub fn main(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: huckit edit [path]\n\nEdit files in path (default: this folder). A file path opens that file.");
+        println!(
+            "usage: huckit edit [--diff[=<branch>]] [path]\n\nEdit files in path (default: this folder). A file path opens that file.\n--diff marks what changed since the branch this one came from, or since <branch>."
+        );
         return 0;
     }
+    // --diff, or --diff=<branch>.
+    let diff = args.iter().find_map(|a| match a.strip_prefix("--diff") {
+        Some("") => Some(None),
+        Some(rest) => rest.strip_prefix('=').map(|b| Some(b.to_string())),
+        None => None,
+    });
+    let path = args.iter().find(|a| !a.starts_with("--"));
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let (root, open) = match args.first() {
+    let (root, open) = match path {
         None => (cwd, None),
         Some(arg) => {
             let p = cwd.join(arg);
@@ -121,7 +132,7 @@ pub fn main(args: &[String]) -> i32 {
     }));
 
     start_watchdog();
-    let mut app = App::new(root, open);
+    let mut app = App::new(root, open, diff);
     let result = app.run(&mut term);
     let gone = hung_up();
     if (gone || result.is_err())
@@ -265,10 +276,25 @@ pub struct App {
     search_forward: bool,
     /// The terminal's cursor is a block (vim's Normal mode), not a bar.
     block_cursor: bool,
+    /// With `--diff`: what changed since the base branch.
+    pub review: Option<Review>,
+}
+
+/// `--diff`: the changes since the base branch, kept current by a thread.
+pub struct Review {
+    watcher: Watcher,
+    /// None until git has answered, or when it couldn't say.
+    pub changes: Option<Changes>,
+    /// The open file's changed lines.
+    pub hunks: Vec<Hunk>,
+    /// Why there's nothing to show, when git couldn't say.
+    pub failed: Option<String>,
+    /// The first answer opens the first changed file.
+    answered: bool,
 }
 
 impl App {
-    fn new(root: PathBuf, open: Option<PathBuf>) -> App {
+    fn new(root: PathBuf, open: Option<PathBuf>, diff: Option<Option<String>>) -> App {
         let (keymap, state_modified) = state::load_keymap();
         let mut tree = Tree::new(root.clone());
         tree.rebuild(false);
@@ -302,7 +328,15 @@ impl App {
             search_from: None,
             search_forward: true,
             block_cursor: false,
+            review: None,
         };
+        app.review = diff.map(|base| Review {
+            watcher: Watcher::start(app.root.clone(), base),
+            changes: None,
+            hunks: Vec::new(),
+            failed: None,
+            answered: open.is_some(),
+        });
         // A tab closed with unsaved edits left them behind; reopen that file.
         let target = open.or_else(|| Doc::recoveries_under(&app.root).into_iter().next());
         if let Some(path) = target {
@@ -405,6 +439,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.take_changes();
         if self.last_disk_check.elapsed() >= Duration::from_secs(1) {
             self.last_disk_check = Instant::now();
             self.check_keymap();
@@ -412,6 +447,7 @@ impl App {
                 let was = doc.changed_on_disk;
                 if doc.check_disk() {
                     self.say("Reloaded: the file changed on disk.", Tone::Info);
+                    self.refresh_hunks();
                 } else if doc.changed_on_disk && !was {
                     self.say("The file changed on disk.", Tone::Warn);
                 }
@@ -422,6 +458,128 @@ impl App {
             self.listing.refresh(self.show_hidden);
             self.tree.rebuild(self.show_hidden);
         }
+    }
+
+    /// Take in what the review's thread found.
+    fn take_changes(&mut self) {
+        let Some(review) = &mut self.review else { return };
+        let Some(update) = review.watcher.rx.try_iter().last() else { return };
+        let first = !review.answered;
+        review.answered = true;
+        let changes = match update {
+            Update::Failed(why) => {
+                let new = review.failed.as_ref() != Some(&why);
+                review.failed = Some(why.clone());
+                review.changes = None;
+                review.hunks.clear();
+                if new {
+                    self.say(why, Tone::Warn);
+                }
+                return;
+            }
+            Update::Changes(changes) => changes,
+        };
+        review.failed = None;
+        let opened = changes.present().first().map(|p| p.to_path_buf());
+        let base = changes.base.name.clone();
+        let none = changes.files.is_empty();
+        if first {
+            // Open the folders on the way to each change, within reason.
+            for path in changes.present().into_iter().take(200) {
+                self.tree.reveal(path);
+            }
+            self.tree.rebuild(self.show_hidden);
+        }
+        if let Some(review) = &mut self.review {
+            review.changes = Some(changes);
+        }
+        if first && self.doc.is_none() {
+            match opened {
+                Some(path) => self.open(&path),
+                None if none => self.say(format!("No changes from {base} yet."), Tone::Info),
+                None => self.say(format!("Only deletions since {base}."), Tone::Info),
+            }
+        }
+        self.refresh_hunks();
+    }
+
+    /// Ask git again which lines of the open file changed.
+    fn refresh_hunks(&mut self) {
+        let (Some(review), Some(doc)) = (&mut self.review, &self.doc) else { return };
+        review.hunks = match &review.changes {
+            Some(c) => changes::hunks(&c.top, &c.base.commit, &doc.path, c.status(&doc.path), doc.buffer.lines.len()),
+            None => Vec::new(),
+        };
+    }
+
+    /// ⌘J: the next change (⌘⇧J the one before), going on to the next
+    /// changed file after the last.
+    fn next_change(&mut self, forward: bool) {
+        let Some(changes) = self.review.as_ref().and_then(|r| r.changes.clone()) else {
+            self.say("Not showing changes. Open this from a worktree in Huckit's sidebar, or run huckit edit --diff.", Tone::Info);
+            return;
+        };
+        let here = self.doc.as_ref().map(|d| (d.path.clone(), d.buffer.cursor.line));
+        let lines = self.doc.as_ref().map_or(1, |d| d.buffer.lines.len());
+        // Where each change shows: a removal from the end is on the last line.
+        let starts: Vec<usize> = self.review.as_ref().unwrap().hunks.iter().map(|h| h.start.min(lines - 1)).collect();
+        if let Some((path, line)) = &here
+            && changes.status(path).is_some()
+        {
+            let target = if forward {
+                starts.iter().copied().find(|s| s > line)
+            } else {
+                starts.iter().copied().rev().find(|s| s < line)
+            };
+            if let Some(start) = target {
+                self.go_to_line(start);
+                return;
+            }
+        }
+        let files: Vec<PathBuf> = changes.present().into_iter().cloned().collect();
+        if files.is_empty() {
+            self.say(format!("No changes from {}.", changes.base.name), Tone::Info);
+            return;
+        }
+        let at = here.as_ref().and_then(|(p, _)| files.iter().position(|f| f == p));
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % files.len(),
+            (Some(i), false) => (i + files.len() - 1) % files.len(),
+            (None, true) => files.iter().position(|f| here.as_ref().is_none_or(|(p, _)| changes::tree_order(f, p).is_gt())).unwrap_or(0),
+            (None, false) => files.iter().rposition(|f| here.as_ref().is_none_or(|(p, _)| changes::tree_order(f, p).is_lt())).unwrap_or(files.len() - 1),
+        };
+        let path = files[next].clone();
+        if here.as_ref().is_some_and(|(p, _)| *p == path) {
+            // The only changed file: round to its first change, or its last.
+            if let Some(&s) = if forward { starts.first() } else { starts.last() } {
+                self.go_to_line(s);
+            }
+            return;
+        }
+        if self.doc.as_ref().is_some_and(|d| d.buffer.dirty()) {
+            self.prompt = Some(After::Open(path));
+        } else {
+            self.open(&path);
+            if !forward && let Some(h) = self.review.as_ref().and_then(|r| r.hunks.last()).copied() {
+                self.go_to_line(h.start);
+            }
+        }
+    }
+
+    fn go_to_line(&mut self, line: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        let line = line.min(doc.buffer.lines.len().saturating_sub(1));
+        doc.buffer.move_to(Pos::new(line, 0), false);
+        // Show some of what's above it.
+        let h = self.hit.text.height.max(1) as usize;
+        if line < doc.scroll_y || line >= doc.scroll_y + h {
+            doc.scroll_y = line.saturating_sub(h / 4);
+        }
+        if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
+            vim.sync(&mut doc.buffer);
+        }
+        self.view = View::Editor;
+        self.follow = true;
     }
 
     pub fn say(&mut self, text: impl Into<String>, tone: Tone) {
@@ -468,6 +626,10 @@ impl App {
                 self.view = View::Editor;
                 self.find = None;
                 self.follow = true;
+                self.refresh_hunks();
+                if let Some(first) = self.review.as_ref().and_then(|r| r.hunks.first()).copied() {
+                    self.go_to_line(first.start);
+                }
             }
             Err(e) => self.say(e, Tone::Error),
         }
@@ -523,6 +685,10 @@ impl App {
                 let name = doc.name();
                 self.say(format!("Saved {name}"), Tone::Info);
                 self.tree.rebuild(self.show_hidden);
+                self.refresh_hunks();
+                if let Some(r) = &self.review {
+                    r.watcher.poke();
+                }
                 true
             }
             Err(e) => {
@@ -698,6 +864,7 @@ impl App {
                     Ok(()) => self.say("Reloaded from disk", Tone::Info),
                     Err(e) => self.say(e, Tone::Error),
                 }
+                self.refresh_hunks();
                 if let (Some(vim), Some(doc)) = (self.vim.as_mut(), self.doc.as_mut()) {
                     vim.sync(&mut doc.buffer);
                 }
@@ -825,6 +992,9 @@ impl App {
                 }
             }
             KeyCode::Esc if self.doc.is_some() => self.view = View::Editor,
+            KeyCode::Char('j' | 'J') if k.modifiers.contains(KeyModifiers::SUPER) => {
+                self.next_change(!k.modifiers.contains(KeyModifiers::SHIFT))
+            }
             KeyCode::Char('.') if !ctrl => self.toggle_hidden(),
             KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::SUPER) => {
                 // Type the start of a name to jump to it.
@@ -926,6 +1096,10 @@ impl App {
                     self.tree_visible = !self.tree_visible;
                     return;
                 }
+                'j' if sup => {
+                    self.next_change(!shift);
+                    return;
+                }
                 'c' => {
                     if let Some(t) = self.doc.as_ref().and_then(|d| d.buffer.selected_text()) {
                         self.copy(t);
@@ -946,6 +1120,7 @@ impl App {
                         Ok(()) => self.say("Reloaded from disk", Tone::Info),
                         Err(e) => self.say(e, Tone::Error),
                     }
+                    self.refresh_hunks();
                     return;
                 }
                 'a' if sup => {
