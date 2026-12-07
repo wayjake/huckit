@@ -93,6 +93,8 @@ struct Tab {
     claude_seen: bool,
     /// Our own editor (`huckit edit`) is in the foreground, so ⌘ keys go to it.
     editor_running: bool,
+    /// The tab was opened to show a worktree's changes (`huckit edit --diff`).
+    review: bool,
     status: Option<AgentStatus>,
     status_at: Option<SystemTime>,
     status_message: Option<String>,
@@ -193,7 +195,8 @@ pub struct Start {
 enum Launch {
     Shell,
     Claude(ClaudeLaunch),
-    Editor,
+    /// `review` shows what changed since the branch this one came from.
+    Editor { review: bool },
 }
 
 /// A question asked before something happens.
@@ -423,7 +426,7 @@ impl App {
             let parent = tab.forked_from.clone().filter(|p| p != "latest" && has_transcript(p));
             let refork = tab.claude_session.as_deref().is_some_and(|id| !has_transcript(id)) && parent.is_some();
             let launch = match &tab.claude_session {
-                _ if tab.editor => Launch::Editor,
+                _ if tab.editor => Launch::Editor { review: tab.review },
                 Some(id) if has_transcript(id) => Launch::Claude(ClaudeLaunch::Resume { session: id.clone() }),
                 // A fork nobody typed into yet has no transcript of its own.
                 // Fork the parent again.
@@ -467,9 +470,10 @@ impl App {
             Launch::Shell => (TabKind::Shell, None, None, None),
             // Quitting the editor closes the tab. If it can't start, the
             // shell stays open with the error.
-            Launch::Editor => {
+            Launch::Editor { review } => {
                 let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "huckit".into());
-                (TabKind::Editor, Some(format!("{} edit || exec \"$SHELL\" -l", claude::sh_quote(&exe))), None, None)
+                let diff = if *review { " --diff" } else { "" };
+                (TabKind::Editor, Some(format!("{} edit{diff} || exec \"$SHELL\" -l", claude::sh_quote(&exe))), None, None)
             }
             Launch::Claude(cl) => {
                 let session_id = match cl {
@@ -531,6 +535,7 @@ impl App {
             claude_running: kind == TabKind::Claude,
             claude_seen: false,
             editor_running: kind == TabKind::Editor,
+            review: matches!(launch, Launch::Editor { review: true }),
             status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
             status_at: None,
             status_message: None,
@@ -641,7 +646,7 @@ impl App {
 
     fn new_editor(&mut self) {
         let cwd = self.current_cwd();
-        self.spawn(cwd, Launch::Editor);
+        self.spawn(cwd, Launch::Editor { review: false });
     }
 
     fn new_claude(&mut self) {
@@ -1233,6 +1238,7 @@ impl App {
                 forked_at: t.forked_at.clone(),
                 expanded: t.expanded,
                 editor: t.editor_running,
+                review: t.editor_running && t.review,
                 name: t.name.clone(),
             })
             .collect();
@@ -1774,18 +1780,25 @@ impl App {
                     if let worktree::Lock::Other(reason) = wt.lock() {
                         tip.push(if reason.is_empty() { "locked".into() } else { format!("locked: {reason}") });
                     }
-                    tip.push(if in_wt.is_empty() {
-                        "No tabs here. Right-click to open one, or to remove the worktree.".into()
-                    } else {
-                        "Right-click to open a tab here, or to remove the worktree.".into()
-                    });
+                    tip.push("Click to see what changed in it since its base branch, in the editor.".into());
+                    tip.push("Right-click to open a tab here, or to remove the worktree.".into());
                     let resp = resp.on_hover_text(tip.join("\n"));
-                    if resp.clicked()
-                        && let Some(&last) = in_wt.last()
-                    {
-                        wt_open = Some(last);
+                    // The editor already showing its changes, if there is one.
+                    let review = in_wt.iter().copied().find(|id| self.tab(*id).is_some_and(|t| t.review && t.editor_running));
+                    let show_changes = || (wt.path.clone(), Launch::Editor { review: true });
+                    if resp.clicked() {
+                        match review {
+                            Some(id) => wt_open = Some(id),
+                            None => wt_launch = Some(show_changes()),
+                        }
                     }
                     resp.context_menu(|ui| {
+                        if ui.button("Show changes in the editor").clicked() {
+                            match review {
+                                Some(id) => wt_open = Some(id),
+                                None => wt_launch = Some(show_changes()),
+                            }
+                        }
                         if ui.button("New shell here").clicked() {
                             wt_launch = Some((wt.path.clone(), Launch::Shell));
                         }

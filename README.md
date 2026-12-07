@@ -37,7 +37,8 @@ without losing the thread.
 - You pick up where you left off. Quit, restart or update, and your tabs come
   back with their Claude sessions resumed.
 - You can check Claude's work right there. ⌘O opens an editor in a new tab for
-  the same folder, and it reloads when Claude changes the open file.
+  the same folder, and it reloads when Claude changes the open file. Click a
+  worktree in the sidebar to see what changed in it since its base branch.
 - It stays light. It's native Rust on Metal: about 75 MB for the app, against
   about 200 MB for each `claude` it runs.
 
@@ -151,6 +152,25 @@ editor tabs that are already open switch within a second.
 | ⌥⌫, ⌘⌫ | Delete a word, delete to the start of the line |
 | Tab / ⇧Tab | Indent, or indent and outdent the selected lines |
 
+### Reviewing a worktree
+
+Click a worktree in the sidebar and the editor opens in it, marking what
+changed since the branch it was made from. That's usually the repo's main
+branch. Huckit works it out from where the branch was created; the header
+says which branch it picked (**vs main**). Changes count from where the two
+branches last met, so later work on main doesn't show up. Commits,
+uncommitted edits and new files all count.
+
+Changed files are colored in the file tree and the listing, with **A** for
+added and **M** for modified. A folder holding changes gets a dot. In an open
+file, changed lines have a bar in the gutter: green for added and yellow for
+changed. A red tick marks where lines were removed. ⌘J goes to the next
+change and on to the next file. ⌘⇧J goes back. The marks follow Claude's
+edits as it works. Clicking the worktree again goes back to this tab.
+
+From a terminal, `huckit edit --diff` does the same in any git checkout, and
+`--diff=<branch>` compares with a branch you choose.
+
 ### Vim keys
 
 With Vim keys the editor starts in Normal mode, and the status line shows the
@@ -250,8 +270,9 @@ answer. Folding the tab's prompt list hides them.
 the tabs working in it under it. That includes a Claude started with
 `claude --worktree` (or ⌘⇧E), which moves into the worktree while its shell
 stays in the repo; Huckit follows the folder Claude's hooks report. Worktrees
-with no tabs are listed too, dimmed. Right-click one to open a shell or Claude
-there, or to remove it: that runs `git worktree remove`, closes its tabs, and
+with no tabs are listed too, dimmed. Click one to see its changes in the
+editor (see [Reviewing a worktree](#reviewing-a-worktree)). Right-click one to
+open a shell or Claude there, or to remove it: that runs `git worktree remove`, closes its tabs, and
 deletes its branch with `git branch -d`, which keeps a branch whose commits
 aren't merged. It asks first, and says if there are uncommitted changes to
 lose. Claude locks the worktrees it makes and doesn't always unlock them;
@@ -310,7 +331,7 @@ about 200 MB for each `claude` process it runs.
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs, the editor keymap, and folder grouping |
-| `src/worktree.rs` | Git worktrees: which repo one belongs to, a repo's list, and removing one |
+| `src/worktree.rs` | Git worktrees: which repo one belongs to, a repo's list, removing one, and the branch one came from |
 | `src/picker.rs` | The ⌘N folder list: recent folders, `~`, search and paths |
 | `src/dialog.rs` | The ⌘N folder picker and the fork/rename name dialog |
 | `src/intro.rs` | The first-run intro, ending with the choice of editor keys |
@@ -318,7 +339,7 @@ about 200 MB for each `claude` process it runs.
 | `src/prefs.rs` | Preferences (⌘,) |
 | `src/app.rs` | Sidebar, shortcuts, the terminal widget |
 | `src/snapshot.rs` | Debug screenshots (see CLAUDE.md) |
-| `src/editor/` | `huckit edit`: the text editor (ratatui). `buffer.rs` (text, cursor, undo), `vim.rs` (vim keys) and `highlight.rs` have no UI and are unit-tested |
+| `src/editor/` | `huckit edit`: the text editor (ratatui). `buffer.rs` (text, cursor, undo), `vim.rs` (vim keys) and `highlight.rs` have no UI and are unit-tested. `changes.rs` runs git for `--diff` on a thread of its own |
 
 `cargo test` runs the unit tests and headless PTY tests.
 

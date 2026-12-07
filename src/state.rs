@@ -85,6 +85,9 @@ pub struct SavedTab {
     /// The tab was running the editor, which starts again on the next launch.
     #[serde(default)]
     pub editor: bool,
+    /// That editor was showing a worktree's changes (`huckit edit --diff`).
+    #[serde(default)]
+    pub review: bool,
     /// A name you gave the tab, shown instead of the one it would get.
     #[serde(default)]
     pub name: Option<String>,

@@ -79,7 +79,7 @@ fn main() -> eframe::Result {
         match arg.as_str() {
             "--claude" | "-c" => start_claude = true,
             "--help" | "-h" => {
-                println!("usage: huckit [--claude] [dir]\n       huckit edit [path]\n\nOpens a tab in dir (a Claude session with --claude).\nedit runs the text editor in this terminal.");
+                println!("usage: huckit [--claude] [dir]\n       huckit edit [--diff[=<branch>]] [path]\n\nOpens a tab in dir (a Claude session with --claude).\nedit runs the text editor in this terminal; --diff marks what changed since a branch.");
                 return Ok(());
             }
             _ => start_dir = PathBuf::from(arg).canonicalize().ok().filter(|p| p.is_dir()),

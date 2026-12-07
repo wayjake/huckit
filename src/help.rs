@@ -165,7 +165,9 @@ fn basics(ui: &mut egui::Ui) {
     para(
         ui,
         "A git worktree shows under the repo it belongs to, with the tabs working in it under it, Claude's \
-         included. Right-click a worktree to open a tab there or to remove it. Removing asks first, and keeps \
+         included. Click a worktree to see what changed in it since its base branch, in the editor: changed \
+         files are colored in the file tree, changed lines get a bar in the gutter, and ⌘J goes to the next \
+         change. Right-click a worktree to open a tab there or to remove it. Removing asks first, and keeps \
          a branch whose commits aren't merged.",
     );
     section(ui, "What the sidebar icons mean");
@@ -259,6 +261,7 @@ fn editor(ui: &mut egui::Ui, help: &mut Help, keymap: Keymap) {
         &[
             ("⌘B", "Show or hide the file tree. Drag its edge to resize it."),
             ("⌃O", "Back to the folder listing; Esc there returns to the file."),
+            ("⌘J  ⌘⇧J", "Next or previous change, when it's showing a worktree's changes."),
             ("⌘W  ⌃Q", "Quit the editor, which closes its tab. Unsaved edits get a Save / Don't save prompt."),
         ],
     );

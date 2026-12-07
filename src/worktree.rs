@@ -1,8 +1,8 @@
 //! Git worktrees: which repo a worktree belongs to, the worktrees a repo
 //! has, and removing one.
 //!
-//! Everything but removal reads git's own files instead of running git, since
-//! the sidebar asks often. A linked worktree's `.git` is a file,
+//! What the sidebar asks for (`main_repo`, `list`) reads git's own files
+//! instead of running git, since it asks often. A linked worktree's `.git` is a file,
 //! `gitdir: <repo>/.git/worktrees/<id>`, and that folder holds `gitdir` (the
 //! path back to the worktree's `.git`), `HEAD`, and `locked` while it's locked.
 //!
@@ -134,6 +134,88 @@ pub fn remove(repo: &Path, wt: &Worktree, force: bool, branch: bool, closing_cla
     }
 }
 
+/// What a worktree's changes are measured against.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Base {
+    /// What to call it: a branch, or a short commit id when no branch fits.
+    pub name: String,
+    /// The commit to diff from: where HEAD and that branch last met, so work
+    /// that landed on the branch since doesn't count as a change here.
+    pub commit: String,
+}
+
+/// `rev`, called `name`, measured from where it and HEAD last met.
+pub fn base_at(root: &Path, rev: &str, name: String) -> Option<Base> {
+    let commit = git_out(root, &["merge-base", rev, "HEAD"])?;
+    Some(Base { name, commit })
+}
+
+/// The branch the checkout at `root` was made from, as a revision and what
+/// to call it.
+///
+/// A branch's first reflog entry says where it came from:
+/// `branch: Created from main` (or `origin/main`), but `git worktree add -b`
+/// writes `HEAD`, and Claude's worktrees a commit id. Then the base is a
+/// local branch holding that commit, preferring the one the main repo has
+/// checked out, then main or master; else such a remote branch; else the
+/// commit itself. With no reflog, it's the main repo's branch.
+pub fn guess_base(root: &Path) -> Option<(String, String)> {
+    let git = |args: &[&str]| git_out(root, args);
+    let own = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let refs = |args: &[&str]| -> Vec<String> {
+        git(&[&["for-each-ref", "--format=%(refname:short)"], args].concat())
+            .map(|s| s.lines().map(str::to_string).filter(|b| Some(b) != own.as_ref()).collect())
+            .unwrap_or_default()
+    };
+    let branches = refs(&["refs/heads"]);
+    let checked_out = main_repo(root).and_then(|repo| {
+        let head = std::fs::read_to_string(repo.join(".git/HEAD")).ok()?;
+        head.trim().strip_prefix("ref: refs/heads/").map(str::to_string)
+    });
+    // The favorite among `among`, which may be remote branches (origin/main).
+    let pick = |among: &[String]| -> Option<String> {
+        let favored = [checked_out.as_deref(), Some("main"), Some("master")];
+        let is = |b: &str, f: &str| b == f || b.split_once('/').is_some_and(|(_, rest)| rest == f);
+        favored.into_iter().flatten().find_map(|f| among.iter().find(|b| is(b, f)).cloned()).or_else(|| among.first().cloned())
+    };
+    let named = |b: String| Some((b.clone(), b));
+
+    let created = own.as_ref().and_then(|b| {
+        let log = git(&["reflog", "show", "--format=%H %gs", &format!("refs/heads/{b}"), "--"])?;
+        let (commit, msg) = log.lines().last()?.split_once(' ')?;
+        Some((commit.to_string(), msg.strip_prefix("branch: Created from ").unwrap_or("").to_string()))
+    });
+    let Some((commit, from)) = created else { return named(pick(&branches)?) };
+    if branches.contains(&from) {
+        return named(from);
+    }
+    // origin/x is x, when there's a local x.
+    if let Some((_, local)) = from.split_once('/')
+        && branches.iter().any(|b| b == local)
+    {
+        return named(local.to_string());
+    }
+    if !from.is_empty() && from != "HEAD" && git(&["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{from}")]).is_some() {
+        return named(from);
+    }
+    if let Some(b) = pick(&refs(&["--contains", &commit, "refs/heads"])) {
+        return named(b);
+    }
+    // origin/HEAD shows as plain `origin`; skip it.
+    let remote: Vec<String> = refs(&["--contains", &commit, "refs/remotes"]).into_iter().filter(|b| b.contains('/')).collect();
+    if let Some(b) = pick(&remote) {
+        return named(b);
+    }
+    let short = git(&["rev-parse", "--short", &commit]).unwrap_or_else(|| commit[..commit.len().min(7)].to_string());
+    Some((commit, short))
+}
+
+/// A git command's output, trimmed, if it succeeded.
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 fn run(cmd: &mut Command) -> Result<(), String> {
     let out = cmd.output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -257,6 +339,61 @@ mod tests {
         // Unless that Claude is in a tab being closed.
         assert!(remove(&repo, &all[1], true, false, true).is_ok());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The base of the checkout at `root`: `named`, or the one it came from.
+    pub fn base(root: &Path, named: Option<&str>) -> Option<Base> {
+        let (rev, name) = match named {
+            Some(n) => (n.to_string(), n.to_string()),
+            None => guess_base(root)?,
+        };
+        base_at(root, &rev, name)
+    }
+
+    fn commit(dir: &Path, msg: &str) {
+        git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", msg]);
+    }
+
+    fn rev(dir: &Path, r: &str) -> String {
+        git_out(dir, &["rev-parse", r]).unwrap()
+    }
+
+    #[test]
+    fn finds_the_branch_a_worktree_came_from() {
+        let (base_dir, repo) = repo();
+        let repo = repo.canonicalize().unwrap();
+        let feat = repo.parent().unwrap().join("repo-feat");
+        // `worktree add -b` from HEAD: the main repo's branch holds that commit.
+        let fork = rev(&repo, "HEAD");
+        commit(&feat, "feat work");
+        // main moving on doesn't move the base commit.
+        commit(&repo, "main work");
+        assert_eq!(base(&feat, None), Some(Base { name: "main".into(), commit: fork.clone() }));
+
+        // Made from a named branch, which wins even over main.
+        git(&feat, &["branch", "topic"]);
+        git(&repo, &["worktree", "add", "-q", "../repo-sub", "-b", "sub", "topic"]);
+        let sub = repo.parent().unwrap().join("repo-sub");
+        commit(&sub, "sub work");
+        assert_eq!(base(&sub, None).unwrap().name, "topic");
+
+        // Made from a commit id, as Claude does: a branch holding it.
+        let at = rev(&feat, "HEAD");
+        git(&repo, &["worktree", "add", "-q", "../repo-c", "-b", "c", &format!("{at}^{{commit}}")]);
+        let c = repo.parent().unwrap().join("repo-c");
+        let found = base(&c, None).unwrap();
+        assert!(found.name == "feat" || found.name == "topic", "{found:?}");
+        assert_eq!(found.commit, at);
+
+        // Asked for by name.
+        assert_eq!(base(&sub, Some("main")), Some(Base { name: "main".into(), commit: fork.clone() }));
+        assert_eq!(base(&sub, Some("no-such-branch")), None);
+
+        // Detached: the main repo's branch.
+        git(&repo, &["worktree", "add", "-q", "--detach", "../repo-d", &fork]);
+        let d = repo.parent().unwrap().join("repo-d");
+        assert_eq!(base(&d, None), Some(Base { name: "main".into(), commit: fork }));
+        let _ = std::fs::remove_dir_all(base_dir);
     }
 
     #[test]
