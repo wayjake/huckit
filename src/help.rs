@@ -395,7 +395,12 @@ fn all_keys(ui: &mut egui::Ui) {
     section(ui, "The app");
     keys(
         ui,
-        &[("⌘,", "Preferences: the editor's keys, and update checks."), ("⌘/", "This help."), ("⌘Q", "Quit. Your tabs come back next time.")],
+        &[
+            ("⌘B", "Overview: what's waiting on you (longest first), what's working, recent sessions, and each project. It also opens after 10 minutes away."),
+            ("⌘,", "Preferences: the editor's keys, update checks, and the overview."),
+            ("⌘/", "This help."),
+            ("⌘Q", "Quit. Your tabs come back next time."),
+        ],
     );
 }
 
