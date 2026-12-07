@@ -8,6 +8,24 @@ Each entry starts with `## <version> · <date>`. Under it, `- ` starts a
 point (wrapped lines are indented two spaces), `**bold**` and `` `code` ``
 work, and a line on its own is a paragraph.
 
+## 0.1.0-beta.5 · 2026-12-07
+
+- **Overview (⌘B).** One screen shows every Claude session: the ones
+  waiting on you (longest wait first), the ones working, your recent
+  sessions, and each project. Click a session, or use ↑ ↓ and Enter, to go
+  to it. Any other key closes it. The grid icon at the top right opens it
+  too.
+- **It's there when you come back.** After 10 minutes with no input, the
+  Overview opens by itself, so you can see what finished while you were
+  away. Turn this off in Preferences (⌘,).
+- **Review a worktree.** Click a worktree in the sidebar to see what changed
+  in it since the branch it came from, usually main. Changed files are
+  marked **A** or **M** in the file tree, changed lines get a bar in the
+  gutter, and ⌘J / ⌘⇧J step through them. Right-click a worktree for
+  **Show changes in the editor** too. From a terminal, `huckit edit --diff`
+  does the same in any git checkout.
+- The Dock shows Huckit's own icon while it runs.
+
 ## 0.1.0-beta.4 · 2026-12-04
 
 - **What's new.** After an update, Huckit opens this window to show what
