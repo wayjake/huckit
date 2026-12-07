@@ -22,6 +22,7 @@ use crate::help::{self, Help};
 use crate::input::{self, MouseButton};
 use crate::intro::{self, Choice};
 use crate::links;
+use crate::overview;
 use crate::picker::{self, Picker};
 use crate::prefs;
 use crate::procinfo;
@@ -105,6 +106,11 @@ struct Tab {
     background: Vec<Activity>,
     /// Something happened while you were looking elsewhere.
     unseen: bool,
+    /// Since when Claude has been waiting on you (finished, or asking), while
+    /// it is. A later idle Notification doesn't move it.
+    waiting_since: Option<SystemTime>,
+    /// When Claude last started or finished something, for the overview.
+    active_at: Option<SystemTime>,
     title: Option<String>,
     /// The sidebar lists this tab's prompts under it.
     expanded: bool,
@@ -212,6 +218,8 @@ enum Dialog {
     Prefs,
     /// The release notes, at entry `at` (newest first).
     WhatsNew { entries: Vec<changelog::Entry>, at: usize },
+    /// Every session at a glance (⌘B), also opened after a while away.
+    Overview(overview::View),
     /// What to call a new worktree for Claude in the repo at `repo` (⌘⇧E).
     Worktree { repo: PathBuf, text: String },
     /// Whether to remove a worktree of `repo`, closing `tabs` (the ones in it).
@@ -281,6 +289,10 @@ pub struct App {
     keymap: Option<Keymap>,
     /// The keymap picked on the intro's keymap card, saved when it closes.
     intro_pick: Keymap,
+    /// When a key, click or pointer move last came in.
+    last_input: Instant,
+    /// Open the overview after `overview::idle_after` with no input.
+    idle_overview: bool,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -378,6 +390,8 @@ impl App {
             last_worktree_scan: Instant::now() - WORKTREES_EVERY,
             keymap: None,
             intro_pick: Keymap::Standard,
+            last_input: Instant::now(),
+            idle_overview: true,
         };
 
         app.restore(state::load());
@@ -399,6 +413,7 @@ impl App {
         self.intro_seen = saved.intro_seen;
         self.seen_version = saved.seen_version.clone();
         self.check_updates = saved.check_updates.unwrap_or(true);
+        self.idle_overview = saved.idle_overview.unwrap_or(true);
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
         // Someone who saw the intro before it asked about editor keys gets
@@ -542,6 +557,8 @@ impl App {
             activity: None,
             background: Vec::new(),
             unseen: false,
+            waiting_since: None,
+            active_at: None,
             title: None,
             expanded: true,
             all_prompts: false,
@@ -815,6 +832,79 @@ impl App {
         }
     }
 
+    /// Opens the overview, or closes it when it's already open (⌘B).
+    fn toggle_overview(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Overview(_))) {
+            self.dialog = None;
+            self.last_input = Instant::now();
+        } else if self.dialog.is_none() || matches!(self.dialog, Some(Dialog::Help(_) | Dialog::Prefs)) {
+            self.dialog = None;
+            self.open_dialog(Dialog::Overview(overview::View::new(None)));
+        }
+    }
+
+    /// After a while with no input, the overview opens by itself, so it's
+    /// there when you come back. Not over the intro or another dialog.
+    fn overview_when_idle(&mut self, ctx: &egui::Context) {
+        if !self.idle_overview || self.dialog.is_some() || self.intro.is_some() {
+            return;
+        }
+        if self.last_input.elapsed() >= overview::idle_after() {
+            self.open_dialog(Dialog::Overview(overview::View::new(Some(self.last_input))));
+            ctx.request_repaint();
+        }
+    }
+
+    /// What the overview shows: each Claude tab, and each folder.
+    fn overview_board(&self) -> overview::Board {
+        let state_of = |t: &Tab| match t.status {
+            _ if !t.claude_live() => overview::State::Ended,
+            Some(AgentStatus::Busy) => overview::State::Working,
+            _ if t.backgrounded() => overview::State::Background,
+            Some(AgentStatus::NeedsInput) => overview::State::NeedsInput,
+            Some(AgentStatus::Done) => overview::State::Done,
+            Some(AgentStatus::Ended) => overview::State::Ended,
+            _ => overview::State::Idle,
+        };
+        let items = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_claude())
+            .map(|t| {
+                let state = state_of(t);
+                let detail = match state {
+                    overview::State::NeedsInput => t.status_message.clone(),
+                    _ => t.activity_tag(),
+                };
+                let prompt = self.prompt_logs.get(&t.id).and_then(|log| log.prompts.last()).map(|p| p.text.clone());
+                overview::Item {
+                    id: t.id,
+                    label: t.label(),
+                    folder: state::folder_name(&t.group),
+                    state,
+                    waiting_since: t.waiting_since,
+                    active_at: t.active_at,
+                    prompt,
+                    detail,
+                }
+            })
+            .collect();
+        let folders = self
+            .folders()
+            .into_iter()
+            .map(|(folder, ids)| {
+                let tabs: Vec<&Tab> = ids.iter().filter_map(|id| self.tab(*id)).collect();
+                overview::Folder {
+                    name: state::folder_name(&folder),
+                    states: tabs.iter().filter(|t| t.is_claude()).map(|t| state_of(t)).collect(),
+                    shells: tabs.iter().filter(|t| !t.is_claude()).count(),
+                    tab: self.last_in_folder.get(&folder).copied().filter(|id| ids.contains(id)).or(ids.first().copied()),
+                }
+            })
+            .collect();
+        overview::Board { items, folders }
+    }
+
     /// The editor's keys changed. It's saved straight away, since editor
     /// tabs read it from the state file.
     fn set_keymap(&mut self, keymap: Keymap) {
@@ -856,16 +946,35 @@ impl App {
                     open = Dialog::WhatsNew { entries, at };
                 }
             },
+            Dialog::Overview(view) => {
+                let board = self.overview_board();
+                match overview::show(ctx, view, &board) {
+                    overview::Outcome::Open => {}
+                    overview::Outcome::Close => {
+                        self.last_input = Instant::now();
+                        return;
+                    }
+                    overview::Outcome::Go(id) => {
+                        self.last_input = Instant::now();
+                        self.activate(id);
+                        return;
+                    }
+                }
+            }
             Dialog::WhatsNew { entries, at } => match changelog::show(ctx, entries, at) {
                 changelog::Outcome::Open => {}
                 changelog::Outcome::Close => return,
             },
-            Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates) {
+            Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates, self.idle_overview) {
                 prefs::Outcome::Open => {}
                 prefs::Outcome::Close => return,
                 prefs::Outcome::Keymap(k) => self.set_keymap(k),
                 prefs::Outcome::CheckUpdates(on) => {
                     self.check_updates = on;
+                    self.mark_dirty();
+                }
+                prefs::Outcome::IdleOverview(on) => {
+                    self.idle_overview = on;
                     self.mark_dirty();
                 }
                 prefs::Outcome::CheckNow => {
@@ -1103,6 +1212,18 @@ impl App {
                 if matches!(hook.status, AgentStatus::Done | AgentStatus::NeedsInput) && !looking {
                     tab.unseen = true;
                 }
+                let waits = |s: Option<AgentStatus>| matches!(s, Some(AgentStatus::Done | AgentStatus::NeedsInput));
+                match (waits(tab.status), waits(Some(hook.status))) {
+                    (true, true) => {}
+                    (false, true) => {
+                        tab.waiting_since = Some(hook.changed_at);
+                        tab.active_at = Some(hook.changed_at);
+                    }
+                    (_, false) => {
+                        tab.waiting_since = None;
+                        tab.active_at = Some(hook.changed_at);
+                    }
+                }
                 tab.status = Some(hook.status);
                 tab.activity = hook.activity;
                 tab.background = hook.background;
@@ -1202,6 +1323,17 @@ impl App {
             Some(Dialog::Name { tab, text, fork }) => format!("name tab={tab} fork={fork} text={text:?}"),
             Some(Dialog::Help(h)) => format!("help page={:?} keys={:?}", h.page, h.keys),
             Some(Dialog::Prefs) => "prefs".to_string(),
+            Some(Dialog::Overview(view)) => {
+                let board = self.overview_board();
+                let names = |list: Vec<&overview::Item>| list.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+                format!(
+                    "overview {} waiting={:?} working={:?} recent={:?}",
+                    view.describe(),
+                    names(overview::waiting(&board.items)),
+                    names(overview::working(&board.items)),
+                    names(overview::recent(&board.items)),
+                )
+            }
             Some(Dialog::WhatsNew { entries, at }) => format!("whats-new {}", entries.get(*at).map_or("", |e| e.version.as_str())),
             Some(Dialog::Worktree { repo, text }) => format!("worktree repo={} text={text:?}", repo.display()),
             Some(Dialog::RemoveWorktree { wt, changes, tabs, branch, .. }) => {
@@ -1257,6 +1389,7 @@ impl App {
             sidebar_zoom: Some(self.sidebar_zoom),
             prompts_zoom: Some(self.prompts_zoom),
             seen_version: self.seen_version.clone(),
+            idle_overview: Some(self.idle_overview),
         });
         self.dirty_since = None;
     }
@@ -1286,6 +1419,7 @@ impl App {
             Key::D => self.ask_fork(),
             Key::N => self.ask_folder(),
             Key::P => self.toggle_prompts(),
+            Key::B => self.toggle_overview(),
             Key::Comma => self.toggle_prefs(),
             Key::Slash | Key::Questionmark => self.toggle_help(),
             // The editor asks about unsaved changes, then quits, which
@@ -1459,6 +1593,12 @@ impl App {
                     if modifiers.mac_cmd && matches!(self.dialog, Some(Dialog::Help(_) | Dialog::Prefs)) =>
                 {
                     self.shortcut(ctx, *key, *modifiers);
+                }
+                // ⌘B closes the overview.
+                Event::Key { key: Key::B, pressed: true, modifiers, .. }
+                    if modifiers.mac_cmd && matches!(self.dialog, Some(Dialog::Overview(_))) =>
+                {
+                    self.toggle_overview();
                 }
                 Event::WindowFocused(focused) => self.window_focus(*focused),
                 _ => {}
@@ -2344,13 +2484,17 @@ impl App {
         let size = Vec2::splat(HEADER_HEIGHT - 6.0);
         let help_rect = Rect::from_center_size(Pos2::new(rect.right() - PAD - size.x / 2.0, rect.center().y), size);
         let prefs_rect = help_rect.translate(Vec2::new(-size.x - 2.0, 0.0));
+        let overview_rect = prefs_rect.translate(Vec2::new(-size.x - 2.0, 0.0));
         let help_hit = ui
             .interact(help_rect, ui.scope_id().with("help-button"), Sense::click())
             .on_hover_text("Help  ⌘/");
         let prefs_hit = ui
             .interact(prefs_rect, ui.scope_id().with("prefs-button"), Sense::click())
             .on_hover_text("Preferences  ⌘,");
-        for (hit, r) in [(&help_hit, help_rect), (&prefs_hit, prefs_rect)] {
+        let overview_hit = ui
+            .interact(overview_rect, ui.scope_id().with("overview-button"), Sense::click())
+            .on_hover_text("Overview  ⌘B");
+        for (hit, r) in [(&help_hit, help_rect), (&prefs_hit, prefs_rect), (&overview_hit, overview_rect)] {
             if hit.hovered() {
                 ui.painter().rect_filled(r, 5.0, theme::SIDEBAR_HOVER);
             }
@@ -2358,6 +2502,10 @@ impl App {
         let color = |hit: &egui::Response| if hit.hovered() { theme::TEXT } else { theme::MUTED };
         help::draw_help_icon(ui.painter(), help_rect.center(), color(&help_hit));
         help::draw_prefs_icon(ui.painter(), prefs_rect.center(), color(&prefs_hit));
+        overview::draw_icon(ui.painter(), overview_rect.center(), color(&overview_hit));
+        if overview_hit.clicked() {
+            self.toggle_overview();
+        }
         if help_hit.clicked() {
             self.toggle_help();
         }
@@ -2366,7 +2514,7 @@ impl App {
         }
 
         let mut text_area = rect;
-        text_area.max.x = prefs_rect.left() - PAD;
+        text_area.max.x = overview_rect.left() - PAD;
         let painter = ui.painter_at(text_area);
         let Some(tab) = self.active_tab() else { return };
         let mut text = state::tildify(tab.here());
@@ -2668,6 +2816,7 @@ impl eframe::App for App {
             self.last_poll = Instant::now();
         }
         self.step_seek(ctx);
+        self.overview_when_idle(ctx);
         let auto = self.check_updates && Updater::auto_checks_apply();
         for event in self.updater.tick(auto) {
             match event {
@@ -2715,6 +2864,21 @@ impl eframe::App for App {
         }
 
         let events = ui.input(|i| i.events.clone());
+        // Only what a person does counts; focus changes and our own
+        // screenshots don't.
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key { .. }
+                    | Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::PointerButton { .. }
+                    | Event::PointerMoved(_)
+                    | Event::MouseWheel { .. }
+            )
+        }) {
+            self.last_input = Instant::now();
+        }
         self.handle_keyboard(&ctx, &events);
 
         let sidebar = egui::Panel::left("sidebar")

@@ -45,6 +45,10 @@ pub struct Saved {
     /// update, or a first install) shows it again.
     #[serde(default)]
     pub seen_version: Option<String>,
+    /// Open the overview after a while with no input. None (an older state
+    /// file) means yes.
+    #[serde(default)]
+    pub idle_overview: Option<bool>,
 }
 
 /// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.

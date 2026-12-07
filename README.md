@@ -98,7 +98,8 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘K | Clear scrollback |
 | ⌘-click | Open the link under the pointer (hold ⌘ to see it underlined) |
 | ⌘= / ⌘- / ⌘0 | Bigger, smaller, normal size for the pane under the pointer: the terminal's font, the sidebar, or the ⌘P panel. Each keeps its own size |
-| ⌘, | Preferences: the editor's keys, and automatic updates |
+| ⌘B | Overview: which sessions are waiting on you (longest first), which are working, your recent sessions, and each project. It also opens by itself after 10 minutes with no input; turn that off in Preferences. The grid icon at the top right opens it too |
+| ⌘, | Preferences: the editor's keys, automatic updates, and the overview |
 | ⌘/ | Help: how Huckit works, and every key. The **?** at the top right opens it too |
 
 Links are found two ways: links a program marks up (OSC 8, which Claude Code

@@ -1,4 +1,5 @@
-//! Preferences (⌘,): the editor's keys, update checks, and the intro.
+//! Preferences (⌘,): the editor's keys, update checks, the overview, and
+//! the intro.
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 
@@ -16,10 +17,12 @@ pub enum Outcome {
     Keymap(Keymap),
     CheckUpdates(bool),
     CheckNow,
+    /// Open the overview by itself after a while away, or not.
+    IdleOverview(bool),
     Intro,
 }
 
-pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool) -> Outcome {
+pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overview: bool) -> Outcome {
     let (escape, up, down) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::NONE, Key::Escape),
@@ -75,6 +78,20 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool) -> Outcome
             if ui.button("Check now").clicked() {
                 outcome = Outcome::CheckNow;
             }
+
+            heading(ui, "Overview");
+            let mut on = idle_overview;
+            if ui.checkbox(&mut on, "Show the overview after 10 minutes away").changed() {
+                outcome = Outcome::IdleOverview(on);
+            }
+            ui.label(
+                RichText::new(
+                    "What's waiting on you, what's working, and your recent sessions, when you come back. \
+                     ⌘B opens it any time.",
+                )
+                .small()
+                .color(theme::MUTED),
+            );
 
             heading(ui, "Intro");
             if ui.button("Show the intro again").clicked() {
