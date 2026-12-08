@@ -90,16 +90,18 @@ Worktrees show up in the sidebar, and each session shows what Claude is doing.
 - **See what Claude is doing.** A tag beside each session says which tool
   it's running (`bash`, `agent`, `edit`…). When its turn ends but it left
   work running (background shells, subagents, monitors, a `/loop`), the tab
-  gets a dim spinner and a tag such as `2 agents · loop`. Hover for details.
+  gets a dim spinner and a tag such as `2 agents · loop`, instead of looking
+  finished. Hover for details.
 - **⌘R** resumes a past session of the folder, from Claude's own list. ⌃A
   there shows every folder's.
 - **Each pane zooms on its own.** ⌘= and ⌘- act on the pane under the
-  pointer: the terminal, the sidebar, or the ⌘P panel.
+  pointer: the terminal, the sidebar, or the ⌘P panel. The sizes are kept
+  between launches.
 - **⌘N takes paths without `~`.** `Desktop/site` finds the folder without
   pressing Tab first. The selected row shows the Tab key, which looks inside
   it.
 - Programs in a tab, such as Claude Code's voice mode, can use the
-  microphone.
+  microphone. macOS asks the first time.
 
 ## 0.1.0-beta.1 · 2026-12-04
 
@@ -107,10 +109,12 @@ The editor gets Vim keys, and Huckit gets Preferences and Help.
 
 - **Vim keys in the editor.** Choose Standard or Vim keys. Vim keys give you
   Normal, Insert and Visual modes, counts, motions, `d` `c` `y` with text
-  objects, `.` to repeat, `/` search, and `:w` `:q` `:wq`. ⌘S, ⌘Z and ⌘F work
-  in every mode.
+  objects (`ciw`, `di(`, `ya"`), `.` to repeat, `/` search, and `:w` `:q`
+  `:wq`. ⌘S, ⌘Z and ⌘F work in every mode.
 - **Pick your keys on first launch.** The intro ends with the keymap choice.
-- **Preferences (⌘,)** for editor keys and update checks.
+  If you've already seen the intro, you get just that card, once.
+- **Preferences (⌘,)** for editor keys and update checks, or to see the
+  intro again. Open editor tabs switch keys within a second.
 - **Help (⌘/ or the ? at the top right)** with the basics, Claude sessions,
   the editor's keys and every shortcut.
 - A quick Esc in the editor is no longer read as ⌥ plus the next key.
@@ -119,15 +123,20 @@ The editor gets Vim keys, and Huckit gets Preferences and Help.
 
 nu-shell is now Huckit, with a text editor and a folder picker.
 
-- **nu-shell is now Huckit**, with a new icon to match. nu-shell can't update
-  itself to Huckit, so install this one by hand. On first launch Huckit copies
+- **nu-shell is now Huckit.** The app, its icon, the disk image and the repo
+  ([wayjake/huckit](https://github.com/wayjake/huckit)) all have the new
+  name, and old links to nu-shell redirect. nu-shell can't update itself to
+  Huckit, so install this one by hand. On first launch Huckit copies
   nu-shell's saved tabs over. Then delete `nu-shell.app`.
-- **Text editor.** ⌘O opens an editor tab for the current folder, with a file
-  tree on the right.
+- **Text editor.** ⌘O opens an editor tab for the current folder. It starts
+  with a listing of the folder. Open a file to edit it, with a file tree on
+  the right. It also runs in any terminal as
+  `/Applications/Huckit.app/Contents/MacOS/huckit edit [path]`.
 - **Folder picker.** ⌘N opens a new shell in a folder you pick: recent
-  folders first, then `~`. ⌘Enter starts Claude there instead.
-- **Named forks.** ⌘D asks what to call the fork. Right-click a tab to
-  rename it.
+  folders first, then `~`. Type to search, or type a path. ⌘Enter starts
+  Claude there instead.
+- **Named forks.** ⌘D asks what to call the fork. The name labels the tab
+  and goes to Claude as `--name`. Right-click a tab to rename it.
 
 ## 0.1.0-alpha.4 · 2026-12-02
 
@@ -135,23 +144,37 @@ Signed by Apple, and ⌘-click opens links.
 
 - **Signed and notarized** by Apple, so a first install opens without a
   Gatekeeper warning.
-- **⌘-click links.** Hold ⌘ to see links underlined, and ⌘-click to open one.
+- **⌘-click links.** Links a program marks up (Claude Code does) and plain
+  `http://`, `https://`, `file://` and `mailto:` URLs open with ⌘-click.
+  Hold ⌘ to see them underlined, with the target at the bottom of the
+  window. Only web, file and mail links open.
 
 ## 0.1.0-alpha.3 · 2026-12-02
 
-Huckit can update itself from inside the app.
+The app can update itself, so this is the last version to install by hand.
 
-- **Updates from inside the app.** New releases are offered in the sidebar
-  footer, checked against GitHub's checksum, and installed with one click.
+- **Updates from inside the app.** It checks GitHub for new releases on
+  launch and every few hours, and the sidebar footer offers one when it's
+  out. Nothing downloads until you click **Update and restart**. The app
+  checks the download against GitHub's checksum, swaps itself, and reopens
+  with your tabs. Right-click the version label in the footer to check now,
+  or to turn checks off.
 
 ## 0.1.0-alpha.2 · 2026-12-02
 
 A resizable sidebar, folders that fold away, and model badges on Claude tabs.
 
-- **Resizable sidebar.** Drag its right edge.
-- **Model and effort** badges on the open Claude tab.
-- **Collapsible folders.** Click a folder's name to fold its tabs away.
-- Terminal text lines up with the cursor at every font size.
+- **Resizable sidebar.** Drag its right edge. The width is remembered.
+- **Model and effort.** The open Claude tab shows its model and effort,
+  such as `Opus 5.5` and `high effort`. They update with Claude's next reply
+  after `/model` or `/effort`.
+- **Collapsible folders.** Click a folder's name to fold its tabs away. The
+  folder you're working in always stays open.
+- Shell tabs use a `$` icon, which no longer looks like a dropdown arrow.
+- Terminal text lines up with the cursor and cell backgrounds at every font
+  size.
+- Jumping to a prompt only pages the tab while Claude is still running in
+  it.
 
 ## 0.1.0-alpha.1 · 2026-12-01
 

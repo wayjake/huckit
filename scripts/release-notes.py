@@ -55,17 +55,28 @@ def entry(version):
     return out
 
 
+def order(version):
+    """A version as something that sorts: 0.1.0-alpha.5 < 0.1.0-beta.1 < 0.1.0."""
+    core, _, pre = version.partition("-")
+    kind, _, n = pre.partition(".")
+    rank = {"alpha": 0, "beta": 1}.get(kind, 2)
+    return (*map(int, core.split(".")), rank, int(n or 0))
+
+
 def main():
     version = sys.argv[1] if len(sys.argv) > 1 else cargo_version()
     lines = entry(version)
     if not lines:
         sys.exit(f"release-notes: no CHANGELOG.md entry for {version}")
+    install = "To install, download the `.dmg` below, open it, and drag the app onto Applications."
+    # Builds before 0.1.0-alpha.5 were nu-shell, which can't update to Huckit.
+    if order(version) >= order("0.1.0-alpha.5"):
+        install += " If you already have Huckit, it offers new releases in its sidebar footer."
     footer = [
         "",
         "---",
         "",
-        "To install, download the `.dmg` below, open it, and drag the app onto "
-        "Applications. If you already have Huckit, it updates itself.",
+        install,
         "",
         f"Requirements and known limits are in the [README]({REPO}/blob/v{version}/README.md#install), "
         f"every release is in the [changelog]({REPO}/blob/main/CHANGELOG.md), "
