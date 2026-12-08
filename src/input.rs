@@ -2,7 +2,7 @@
 //! expects.
 
 use alacritty_terminal::term::TermMode;
-use eframe::egui::{Key, Modifiers};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2};
 
 fn letter(key: Key) -> Option<char> {
     use Key::*;
@@ -197,6 +197,28 @@ pub fn encode_mouse(
     }
 }
 
+/// On a Mac, Control-click is a right-click. Without it a one-button mouse (a
+/// Magic Mouse set up that way) has no way to open a context menu, and egui
+/// doesn't make the switch itself. So a primary press with Control (and not
+/// ⌘, which opens links) becomes a secondary one where `menus(pos)` says
+/// context menus live, and so does the release that ends it. `held` carries
+/// that press to its release, which may come after Control is let go.
+pub fn control_click_as_secondary(events: &mut [Event], held: &mut bool, menus: impl Fn(Pos2) -> bool) {
+    for event in events {
+        let Event::PointerButton { pos, button: button @ PointerButton::Primary, pressed, modifiers } = event else {
+            continue;
+        };
+        if *pressed {
+            *held = modifiers.ctrl && !modifiers.mac_cmd && menus(*pos);
+            if *held {
+                *button = PointerButton::Secondary;
+            }
+        } else if std::mem::take(held) {
+            *button = PointerButton::Secondary;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +229,51 @@ mod tests {
         let mut m = Modifiers::NONE;
         f(&mut m);
         m
+    }
+
+    fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+    }
+
+    fn buttons(events: &[Event]) -> Vec<PointerButton> {
+        events.iter().filter_map(|e| if let Event::PointerButton { button, .. } = e { Some(*button) } else { None }).collect()
+    }
+
+    #[test]
+    fn control_click_is_a_right_click_where_menus_are() {
+        let ctrl = mods(|m| m.ctrl = true);
+        let menus = |p: Pos2| p.x < 100.0;
+        let (menu, term) = (Pos2::new(50.0, 10.0), Pos2::new(500.0, 10.0));
+        let mut held = false;
+
+        let mut events = [button(menu, true, ctrl), button(menu, false, ctrl)];
+        control_click_as_secondary(&mut events, &mut held, menus);
+        assert_eq!(buttons(&events), [PointerButton::Secondary; 2]);
+
+        // Over the terminal, programs reading the mouse still get Control-left.
+        let mut events = [button(term, true, ctrl), button(term, false, ctrl)];
+        control_click_as_secondary(&mut events, &mut held, menus);
+        assert_eq!(buttons(&events), [PointerButton::Primary; 2]);
+
+        // Plain and ⌘ clicks are left alone.
+        let cmd = mods(|m| {
+            m.ctrl = true;
+            m.mac_cmd = true;
+            m.command = true;
+        });
+        for m in [NONE, cmd] {
+            let mut events = [button(menu, true, m), button(menu, false, m)];
+            control_click_as_secondary(&mut events, &mut held, menus);
+            assert_eq!(buttons(&events), [PointerButton::Primary; 2]);
+        }
+
+        // Letting go of Control first, in a later frame, still ends the right-click.
+        let mut events = [button(menu, true, ctrl)];
+        control_click_as_secondary(&mut events, &mut held, menus);
+        let mut events = [button(menu, false, NONE)];
+        control_click_as_secondary(&mut events, &mut held, menus);
+        assert_eq!(buttons(&events), [PointerButton::Secondary]);
+        assert!(!held);
     }
 
     fn key(k: Key, m: Modifiers) -> Vec<u8> {
