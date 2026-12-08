@@ -143,7 +143,7 @@ const og = render(
     <img src="${SHOT}" style="position:absolute;left:560px;top:52px;width:800px;display:block">
     <div style="position:absolute;left:68px;top:64px;bottom:64px;width:470px;display:flex;flex-direction:column;justify-content:space-between">
       ${svg(LOCKUP_VIEWBOX, lockup(LIME, PAPER), ` width="250" style="display:block"`)}
-      <div style="color:${PAPER};font-size:68px;line-height:0.98;font-weight:800;font-style:italic;letter-spacing:-0.025em">Every Claude session, <span style="color:${LIME}">sorted by project.</span></div>
+      <div style="color:${PAPER};font-size:68px;line-height:0.98;font-weight:800;font-style:italic;letter-spacing:-0.025em">Send every Claude.<br><span style="color:${LIME}">Stay in control.</span></div>
       <div style="color:#a3a49a;font-size:27px;line-height:1.3">A macOS terminal for running many Claude Code sessions at once.</div>
     </div>
   </div>`,

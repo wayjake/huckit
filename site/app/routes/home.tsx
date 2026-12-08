@@ -69,6 +69,7 @@ export default function Home() {
       <Nav />
       <main>
         <Hero />
+        <Name />
         <Features />
         <Editor />
         <Fork />
@@ -126,13 +127,14 @@ function Hero() {
           {VERSION} · every session at a glance
         </a>
         <h1 className="mx-auto max-w-4xl text-5xl leading-[0.95] font-extrabold tracking-tight italic sm:text-7xl">
-          Every Claude session,
+          Send every Claude.
           <br />
-          <span className="text-lime">sorted by project.</span>
+          <span className="text-lime">Stay in control.</span>
         </h1>
         <p className="mx-auto mt-7 max-w-2xl text-lg text-mute sm:text-xl">
-          Huckit is a macOS terminal for running many Claude Code sessions at once. Tabs group themselves by
-          project folder, show you which Claude needs you, and fork into a new tab with one key.
+          Huckit is a macOS terminal for running many Claude Code sessions at once. Tabs sort themselves by project
+          folder, show you which Claude needs you, and fork into a new tab with one key, so going fast never means
+          losing track.
         </p>
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
           <a
@@ -171,6 +173,72 @@ function SectionHead({ eyebrow, title, children }: { eyebrow: string; title: Rea
       <h2 className="text-4xl leading-[1.02] font-extrabold tracking-tight italic sm:text-5xl">{title}</h2>
       {children && <p className="mt-5 text-lg text-mute">{children}</p>}
     </div>
+  );
+}
+
+// Where the name comes from, and the gear that makes it safe to go fast.
+const GEAR: { part: string; title: string; body: React.ReactNode }[] = [
+  {
+    part: "The harness",
+    title: "You always know where each one is.",
+    body: (
+      <>
+        Every Claude reports whether it's working, waiting on you, or done. <K>⌘B</K> lists the ones waiting, longest
+        first.
+      </>
+    ),
+  },
+  {
+    part: "The suspension",
+    title: "A rough landing stays contained.",
+    body: (
+      <>
+        <K>⌘D</K> forks a session and leaves the original untouched. <K>⌘⇧E</K> gives Claude its own git worktree, away
+        from your branch.
+      </>
+    ),
+  },
+  {
+    part: "The landing",
+    title: "You walk away with everything.",
+    body: (
+      <>
+        Quit, restart or update and every session resumes. Click a worktree to review what changed before you keep it.
+      </>
+    ),
+  },
+];
+
+function Name() {
+  return (
+    <section id="name" className="scroll-mt-16 border-t border-white/5">
+      <div className="mx-auto grid max-w-6xl grid-cols-1 gap-14 px-5 py-24 sm:py-32 lg:grid-cols-[1fr_1.1fr]">
+        <div className="max-w-2xl">
+          <p className="mb-3 font-mono text-xs tracking-[0.2em] text-lime uppercase">The name</p>
+          <h2 className="text-4xl leading-[1.02] font-extrabold tracking-tight italic sm:text-5xl">
+            Huck it: send it as far as it'll go.
+          </h2>
+          <p className="mt-5 text-lg text-mute">
+            In off-road, to huck it is to point a truck or a dune buggy at a jump and launch it. From the stands it
+            looks reckless. From the driver's seat it isn't: the drivers who go farthest are strapped into racing
+            harnesses, running long-travel suspension, and know where they'll land.
+          </p>
+          <p className="mt-5 text-lg text-mute">
+            Running Claude Code feels like that now: six sessions, four repos, a worktree for the wild idea. Huckit
+            doesn't slow Claude down or drive for you. It's the gear that keeps you in control while it runs.
+          </p>
+        </div>
+        <ul className="divide-y divide-line self-center rounded-2xl border border-line bg-ink-2">
+          {GEAR.map((g) => (
+            <li key={g.part} className="px-6 py-5">
+              <p className="font-mono text-xs tracking-[0.2em] text-lime uppercase">{g.part}</p>
+              <p className="mt-2 font-semibold">{g.title}</p>
+              <p className="mt-1 text-sm leading-relaxed text-mute">{g.body}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </section>
   );
 }
 
@@ -339,7 +407,7 @@ function Fork() {
           <Logo variant="mark" title="" className="mb-8 h-12 w-auto" />
           <p className="mb-3 font-mono text-xs tracking-[0.2em] uppercase opacity-70">One-key forking</p>
           <h2 className="text-4xl leading-[1.02] font-extrabold tracking-tight italic sm:text-6xl">
-            Try the other idea without losing this one.
+            Send the wild idea. Keep the safe one.
           </h2>
           <p className="mt-6 max-w-xl text-lg text-ink/75">
             <K tone="ink">⌘D</K> forks the current Claude session into a new tab in the same folder, after asking what to
@@ -436,7 +504,7 @@ function Install() {
     <section id="install" className="scroll-mt-16 border-t border-white/5">
       <div className="mx-auto grid max-w-6xl items-center gap-14 px-5 py-24 sm:py-32 lg:grid-cols-[1fr_auto] grid-cols-1">
         <div>
-          <SectionHead eyebrow="Install" title="Three steps, then updates come to you." />
+          <SectionHead eyebrow="Install" title="Strap in: three steps, then updates come to you." />
           <ol className="mt-10 space-y-6">
             {[
               <>
