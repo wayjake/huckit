@@ -8,6 +8,18 @@ Each entry starts with `## <version> · <date>`. Under it, `- ` starts a
 point (wrapped lines are indented two spaces), `**bold**` and `` `code` ``
 work, and a line on its own is a paragraph.
 
+## 0.1.0-beta.7 · 2026-12-08
+
+- **Status for a claude you type.** A Claude you start by typing `claude` in
+  a tab couldn't show its status, so it never appeared in the fleet panel.
+  When the panel sees one, it offers to add Huckit's status hooks to
+  Claude's settings (`~/.claude/settings.json`). Huckit backs the file up
+  first and leaves the rest of it alone, and the hooks do nothing outside
+  Huckit. Restart a Claude that's already open to see its status.
+  Preferences (⌘,) can add or remove them any time.
+- Control-click opens the menus in the sidebar and the ⌘P panel, as a
+  right-click does.
+
 ## 0.1.0-beta.6 · 2026-12-08
 
 - **Fleet panel.** The bottom of the sidebar lists every Claude session that
