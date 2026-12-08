@@ -1,5 +1,5 @@
 /** The release the page offers. Keep in step with Cargo.toml and the GitHub release tag. */
-export const VERSION = "0.1.0-beta.6";
+export const VERSION = "0.1.0-beta.7";
 
 export const REPO = "https://github.com/wayjake/huckit";
 /** The release's own page, with its notes. */
