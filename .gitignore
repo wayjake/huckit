@@ -1,3 +1,4 @@
 /target
 *.sync-conflict-*
 .DS_Store
+/.claude/worktrees

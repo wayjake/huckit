@@ -16,6 +16,18 @@ folders and Claude Code sessions. See README.md for features and the module map.
 - `HUCKIT_TEST_TRANSCRIPT=<jsonl> cargo test real_transcript -- --nocapture` prints the prompts the ⌘P panel would show for a real session.
 - `target/` must stay out of Syncthing. `~/Work/.stignore` has a `huckit/target` line for it.
 
+## Keeping the repo clean
+
+Several Claude sessions often work in this repo at once, sometimes in the same checkout. Leave the repo as you'd want to find it: everything on GitHub, nothing half-done locally.
+
+- **Check before you touch git.** Run `git status` and `git branch --show-current` first. Changes you didn't make, or a branch you didn't create, belong to another session. Don't switch branches, stash, commit or reset over them. Do your work in a worktree instead.
+- **One change, one branch, one PR.** `git fetch --prune`, then branch from `origin/main`. In a shared checkout, use a worktree (`git worktree add <path> -b <branch> origin/main`). Claude's own (`claude --worktree`, or ⌘⇧E in Huckit) go in `.claude/worktrees/`. A new worktree builds `target/` from cold, about 40 s.
+- **Push early.** Once it builds and `cargo test` passes, push and open the PR. Work that only exists on a local branch or in a stash is easy to lose.
+- **After a merge, clean up straight away.** `git checkout main && git pull --ff-only`, delete the branch locally and on GitHub (`git push origin --delete <branch>`, if GitHub didn't already), and `git worktree remove` its worktree. Rebase any open PR the merge put out of date. If two open PRs touch the top of `CHANGELOG.md`, merge one, then rebase the other.
+- **Squash merges hide what's merged.** `git branch --merged` can't tell, so check the PR instead. A branch is safe to delete when its PR is merged and the branch tip is the PR's last commit (`gh pr list --state merged --head <branch> --json headRefOid`).
+- **A release is done when all of these are:** the release PR is merged, the GitHub release on `v<version>` is published with the DMG and notes from `scripts/release-notes.py`, and the site offers it (`site/app/release.ts`, its own PR).
+- **Before you finish,** check that nothing is left behind: `git status` is clean, `git worktree list` shows only what's still in use, `git branch -vv` shows nothing `ahead` and no branch without an open PR, and `gh pr list` has only PRs that are still being worked on.
+
 ## Seeing the running app
 
 Screen capture usually isn't available to agents. The app can snapshot itself instead:
