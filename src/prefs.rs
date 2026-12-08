@@ -19,10 +19,12 @@ pub enum Outcome {
     CheckNow,
     /// Open the overview by itself after a while away, or not.
     IdleOverview(bool),
+    /// Add our hooks to Claude's own settings, or take them out.
+    UserHooks(bool),
     Intro,
 }
 
-pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overview: bool) -> Outcome {
+pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overview: bool, user_hooks: bool) -> Outcome {
     let (escape, up, down) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::NONE, Key::Escape),
@@ -88,6 +90,21 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
                 RichText::new(
                     "What's waiting on you, what's working, and your recent sessions, when you come back. \
                      ⌘B opens it any time.",
+                )
+                .small()
+                .color(theme::MUTED),
+            );
+
+            heading(ui, "Claude status");
+            let mut on = user_hooks;
+            if ui.checkbox(&mut on, "Show the status of a Claude you start by typing claude").changed() {
+                outcome = Outcome::UserHooks(on);
+            }
+            ui.label(
+                RichText::new(
+                    "Huckit learns what each Claude is doing from hooks. It adds them to the Claude sessions it \
+                     starts. This adds them to ~/.claude/settings.json too, so every Claude in a Huckit tab has \
+                     them. They do nothing outside Huckit. A Claude reads them when it starts.",
                 )
                 .small()
                 .color(theme::MUTED),

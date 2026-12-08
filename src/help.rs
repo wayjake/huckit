@@ -192,6 +192,12 @@ fn basics(ui: &mut egui::Ui) {
         it; opening a finished session takes it off the list, and one asking for a permission stays until \
         you answer. Click the header to fold the panel down to its counts.",
     );
+    para(
+        ui,
+        "A Claude you start by typing claude can't report its status until Huckit's hooks are in Claude's \
+        own settings. The panel offers to add them when it sees one, and Preferences (⌘,) can add or remove \
+        them. They do nothing outside Huckit, and a Claude reads them when it starts.",
+    );
     section(ui, "Links");
     para(
         ui,

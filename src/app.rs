@@ -304,6 +304,11 @@ pub struct App {
     idle_overview: bool,
     /// The fleet panel is folded down to its header.
     fleet_folded: bool,
+    /// Our hooks are in Claude's own settings, so every Claude in a tab
+    /// reports its status, however it was started.
+    user_hooks: bool,
+    /// You said no to adding them; the fleet panel doesn't ask again.
+    user_hooks_declined: bool,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -406,6 +411,8 @@ impl App {
             last_input: Instant::now(),
             idle_overview: true,
             fleet_folded: false,
+            user_hooks: claude::user_hooks_installed(),
+            user_hooks_declined: false,
         };
 
         app.restore(state::load());
@@ -429,6 +436,7 @@ impl App {
         self.check_updates = saved.check_updates.unwrap_or(true);
         self.idle_overview = saved.idle_overview.unwrap_or(true);
         self.fleet_folded = saved.fleet_folded;
+        self.user_hooks_declined = saved.user_hooks_declined;
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
         // Someone who saw the intro before it asked about editor keys gets
@@ -516,7 +524,10 @@ impl App {
                 };
                 // Which session gets picked isn't known until Claude says.
                 let known = (!matches!(cl, ClaudeLaunch::Pick)).then_some(session_id.clone());
-                (TabKind::Claude, Some(cl.command_line(&session_id)), known, parent)
+                // Claude would run our hooks twice if they're in its own
+                // settings too. Look again: they could have been taken out.
+                self.user_hooks = claude::user_hooks_installed();
+                (TabKind::Claude, Some(cl.command_line_with(&session_id, !self.user_hooks)), known, parent)
             }
         };
 
@@ -986,7 +997,7 @@ impl App {
                 changelog::Outcome::Open => {}
                 changelog::Outcome::Close => return,
             },
-            Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates, self.idle_overview) {
+            Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates, self.idle_overview, self.user_hooks) {
                 prefs::Outcome::Open => {}
                 prefs::Outcome::Close => return,
                 prefs::Outcome::Keymap(k) => self.set_keymap(k),
@@ -998,6 +1009,7 @@ impl App {
                     self.idle_overview = on;
                     self.mark_dirty();
                 }
+                prefs::Outcome::UserHooks(on) => self.set_user_hooks(on),
                 prefs::Outcome::CheckNow => {
                     self.updater.dismissed = None;
                     self.updater.check_now();
@@ -1347,6 +1359,12 @@ impl App {
         let needs: Vec<String> = overview::needs_you(&board.items).iter().map(|i| format!("{} {:?}", i.label, ago(i.waiting_since))).collect();
         let running: Vec<String> = overview::running(&board.items).iter().map(|i| format!("{} {:?}", i.label, ago(i.busy_since))).collect();
         out.push_str(&format!("=== fleet folded={} needs_you={needs:?} running={running:?}\n", self.fleet_folded));
+        out.push_str(&format!(
+            "=== user_hooks installed={} declined={} unreported={:?}\n",
+            self.user_hooks,
+            self.user_hooks_declined,
+            self.unreported_claude().map(|t| t.label())
+        ));
         out.push_str(&format!("=== update phase={:?} dismissed={:?}\n", self.updater.phase, self.updater.dismissed));
         let dialog = match &self.dialog {
             None => "none".to_string(),
@@ -1425,6 +1443,7 @@ impl App {
             seen_version: self.seen_version.clone(),
             idle_overview: Some(self.idle_overview),
             fleet_folded: self.fleet_folded,
+            user_hooks_declined: self.user_hooks_declined,
         });
         self.dirty_since = None;
     }
@@ -2158,6 +2177,33 @@ impl App {
         });
     }
 
+    /// Add our hooks to Claude's own settings, or take them out.
+    fn set_user_hooks(&mut self, on: bool) {
+        let backup = state::data_dir().join("claude-settings-backup.json");
+        let shown = claude::user_settings_path().map(|p| state::tildify(&p)).unwrap_or_default();
+        match claude::set_user_hooks(on, &backup) {
+            Ok(()) => {
+                self.user_hooks = on;
+                if !on {
+                    self.user_hooks_declined = true;
+                }
+                self.mark_dirty();
+                self.toast(if on {
+                    format!("Added status hooks to {shown}. A Claude you start from now on shows its status.")
+                } else {
+                    format!("Took Huckit's hooks out of {shown}.")
+                });
+            }
+            Err(e) => self.toast(format!("Couldn't change Claude's settings: {e}")),
+        }
+    }
+
+    /// A Claude is running in a tab without ever reporting its status: one
+    /// typed at the prompt, which our `--settings` never reached.
+    fn unreported_claude(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.claude_running && t.status.is_none())
+    }
+
     /// The fleet panel, docked above the footer: every Claude session that
     /// needs you (longest wait first) or is running (longest first), with how
     /// long. The header keeps the counts while the panel is folded.
@@ -2180,6 +2226,36 @@ impl App {
         let top = ui.cursor().top();
         painter.hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
         ui.add_space(s(4.0));
+
+        // A Claude typed at the prompt can't report until our hooks are in
+        // Claude's own settings. Offer to put them there, once.
+        let mut hooks_answer: Option<bool> = None;
+        if !self.user_hooks && !self.user_hooks_declined && self.unreported_claude().is_some() {
+            egui::Frame::new().fill(theme::SIDEBAR_ACTIVE).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("A Claude you start by typing claude can't show its status here.")
+                        .size(s(11.5))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(s(4.0));
+                ui.horizontal_wrapped(|ui| {
+                    let add = ui.add(egui::Button::new(egui::RichText::new("Add status hooks").size(s(11.0)).color(theme::INK)).fill(theme::LIME));
+                    let tip = format!(
+                        "Adds Huckit's hooks to {}, after a backup. They do nothing outside Huckit. \
+                         A Claude you start after this shows its status; restart one that's open now.",
+                        claude::user_settings_path().map(|p| state::tildify(&p)).unwrap_or_default()
+                    );
+                    if add.on_hover_text(tip).clicked() {
+                        hooks_answer = Some(true);
+                    }
+                    if ui.add(egui::Button::new(egui::RichText::new("Not now").size(s(11.0)))).on_hover_text("Preferences (⌘,) can add them later.").clicked() {
+                        hooks_answer = Some(false);
+                    }
+                });
+            });
+            ui.add_space(s(4.0));
+        }
 
         // Header: fold arrow, then the counts, lime while anything needs you.
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
@@ -2296,6 +2372,14 @@ impl App {
         if fold {
             self.fleet_folded = !self.fleet_folded;
             self.mark_dirty();
+        }
+        match hooks_answer {
+            Some(true) => self.set_user_hooks(true),
+            Some(false) => {
+                self.user_hooks_declined = true;
+                self.mark_dirty();
+            }
+            None => {}
         }
         if let Some(id) = open {
             self.activate(id);

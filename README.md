@@ -239,7 +239,9 @@ conversation in that folder.
 SessionEnd).
 Each hook writes its payload to
 `~/Library/Application Support/Huckit/hooks/<tab>.<event>.json`, with the
-tab found through `HUCKIT_TAB_ID`. The sidebar shows the result:
+tab found through `HUCKIT_TAB_ID`. A hook from a `claude -p` or SDK session
+started inside a tab (`CLAUDE_CODE_ENTRYPOINT=sdk-…`) is skipped, so it can't
+take the tab over. The sidebar shows the result:
 
 | Icon | Means |
 |---|---|
@@ -258,6 +260,17 @@ The current tool comes from PreToolUse. The background list comes from the
 `background_tasks` and `session_crons` in Stop's payload. No hook fires when a
 background task finishes, so the list is as of the last turn; Claude usually
 takes another turn when one finishes, which refreshes it.
+
+A `claude` typed at a shell prompt doesn't get `--settings`, so on its own it
+can't report. When one is running without a status, the fleet panel offers
+to add the same hooks to Claude's own settings (`~/.claude/settings.json`, or
+`$CLAUDE_CONFIG_DIR/settings.json`), where every Claude finds them; so does
+Preferences. Huckit backs the file up first, to
+`~/Library/Application Support/Huckit/claude-settings-backup.json`, keeps
+everything else in it as it was, and takes only its own hooks out again. The
+hooks do nothing outside a Huckit tab, and a Claude reads them when it
+starts. While they're there, Huckit leaves `--settings` off the sessions it
+starts.
 
 Esc stops a turn without firing Stop, so on its own the last hook would
 still say Claude is working. Claude records the interruption in the
