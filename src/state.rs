@@ -49,6 +49,10 @@ pub struct Saved {
     /// file) means yes.
     #[serde(default)]
     pub idle_overview: Option<bool>,
+    /// The fleet panel at the bottom of the sidebar is folded down to its
+    /// header.
+    #[serde(default)]
+    pub fleet_folded: bool,
 }
 
 /// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.

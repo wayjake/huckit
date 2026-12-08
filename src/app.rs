@@ -99,6 +99,8 @@ struct Tab {
     status: Option<AgentStatus>,
     status_at: Option<SystemTime>,
     status_message: Option<String>,
+    /// Claude is asking something it can't go on without (a permission).
+    asking: bool,
     /// The tool Claude is running right now, while it runs one.
     activity: Option<Activity>,
     /// Background work still going after Claude's turn ended: subagents,
@@ -111,6 +113,9 @@ struct Tab {
     waiting_since: Option<SystemTime>,
     /// When Claude last started or finished something, for the overview.
     active_at: Option<SystemTime>,
+    /// When its current turn began, while it works: the fleet panel's
+    /// "running 4m". Unlike `active_at`, a tool call doesn't move it.
+    busy_since: Option<SystemTime>,
     title: Option<String>,
     /// The sidebar lists this tab's prompts under it.
     expanded: bool,
@@ -233,6 +238,8 @@ pub struct App {
     folder_order: Vec<PathBuf>,
     last_in_folder: HashMap<PathBuf, u64>,
     collapsed_folders: Vec<PathBuf>,
+    /// Folders whose worktrees with no tabs are listed, not folded into one row.
+    idle_worktrees_shown: Vec<PathBuf>,
     sidebar_width: f32,
     /// The terminal's font size. The sidebar and the ⌘P panel zoom on their
     /// own: ⌘= and ⌘- act on whichever the pointer is over.
@@ -293,6 +300,8 @@ pub struct App {
     last_input: Instant,
     /// Open the overview after `overview::idle_after` with no input.
     idle_overview: bool,
+    /// The fleet panel is folded down to its header.
+    fleet_folded: bool,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -354,6 +363,7 @@ impl App {
             folder_order: Vec::new(),
             last_in_folder: HashMap::new(),
             collapsed_folders: Vec::new(),
+            idle_worktrees_shown: Vec::new(),
             sidebar_width: SIDEBAR_WIDTH,
             font_size: DEFAULT_FONT_SIZE,
             sidebar_zoom: 1.0,
@@ -392,6 +402,7 @@ impl App {
             intro_pick: Keymap::Standard,
             last_input: Instant::now(),
             idle_overview: true,
+            fleet_folded: false,
         };
 
         app.restore(state::load());
@@ -414,6 +425,7 @@ impl App {
         self.seen_version = saved.seen_version.clone();
         self.check_updates = saved.check_updates.unwrap_or(true);
         self.idle_overview = saved.idle_overview.unwrap_or(true);
+        self.fleet_folded = saved.fleet_folded;
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
         // Someone who saw the intro before it asked about editor keys gets
@@ -554,13 +566,16 @@ impl App {
             status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
             status_at: None,
             status_message: None,
+            asking: false,
             activity: None,
             background: Vec::new(),
             unseen: false,
             waiting_since: None,
             active_at: None,
+            busy_since: None,
             title: None,
-            expanded: true,
+            // Prompts start folded away; the arrow opens them.
+            expanded: false,
             all_prompts: false,
             name: None,
         });
@@ -884,6 +899,9 @@ impl App {
                     state,
                     waiting_since: t.waiting_since,
                     active_at: t.active_at,
+                    busy_since: t.busy_since,
+                    unseen: t.unseen,
+                    asking: t.asking && t.status == Some(AgentStatus::NeedsInput),
                     prompt,
                     detail,
                 }
@@ -1209,10 +1227,14 @@ impl App {
                     tab.claude_cwd = hook.cwd;
                 }
                 let looking = active == Some(tab.id) && window_focused;
-                if matches!(hook.status, AgentStatus::Done | AgentStatus::NeedsInput) && !looking {
+                let waits = |s: Option<AgentStatus>| matches!(s, Some(AgentStatus::Done | AgentStatus::NeedsInput));
+                // Finishing, or asking, while you're elsewhere. Claude's
+                // reminder a minute later that it's idle doesn't bring back
+                // a session you've opened since.
+                if waits(Some(hook.status)) && (!waits(tab.status) || hook.asking) && !looking {
                     tab.unseen = true;
                 }
-                let waits = |s: Option<AgentStatus>| matches!(s, Some(AgentStatus::Done | AgentStatus::NeedsInput));
+                tab.asking = hook.asking;
                 match (waits(tab.status), waits(Some(hook.status))) {
                     (true, true) => {}
                     (false, true) => {
@@ -1223,6 +1245,9 @@ impl App {
                         tab.waiting_since = None;
                         tab.active_at = Some(hook.changed_at);
                     }
+                }
+                if hook.status == AgentStatus::Busy && tab.status != Some(AgentStatus::Busy) {
+                    tab.busy_since = Some(hook.changed_at);
                 }
                 tab.status = Some(hook.status);
                 tab.activity = hook.activity;
@@ -1313,6 +1338,12 @@ impl App {
                 out.push_str(&tab.session.screen_text());
             }
         }
+        let board = self.overview_board();
+        let wall = SystemTime::now();
+        let ago = |t: Option<SystemTime>| t.map(|t| overview::short_age(wall.duration_since(t).unwrap_or_default()));
+        let needs: Vec<String> = overview::needs_you(&board.items).iter().map(|i| format!("{} {:?}", i.label, ago(i.waiting_since))).collect();
+        let running: Vec<String> = overview::running(&board.items).iter().map(|i| format!("{} {:?}", i.label, ago(i.busy_since))).collect();
+        out.push_str(&format!("=== fleet folded={} needs_you={needs:?} running={running:?}\n", self.fleet_folded));
         out.push_str(&format!("=== update phase={:?} dismissed={:?}\n", self.updater.phase, self.updater.dismissed));
         let dialog = match &self.dialog {
             None => "none".to_string(),
@@ -1390,6 +1421,7 @@ impl App {
             prompts_zoom: Some(self.prompts_zoom),
             seen_version: self.seen_version.clone(),
             idle_overview: Some(self.idle_overview),
+            fleet_folded: self.fleet_folded,
         });
         self.dirty_since = None;
     }
@@ -1651,6 +1683,7 @@ impl App {
         let mut wt_open: Option<u64> = None;
         let mut wt_launch: Option<(PathBuf, Launch)> = None;
         let mut wt_remove: Option<(PathBuf, Worktree)> = None;
+        let mut idle_toggle: Option<PathBuf> = None;
         let mut close: Option<u64> = None;
         let mut fork: Option<u64> = None;
         let mut rename: Option<u64> = None;
@@ -1880,7 +1913,41 @@ impl App {
                 for &id in ids.iter().filter(|id| self.tab(**id).is_some_and(|t| t.worktree.is_none())) {
                     draw_tab(ui, id);
                 }
-                for wt in &trees {
+                // Worktrees with a tab open in them are listed. The rest fold
+                // into one row (`None` here) that lists them when clicked.
+                let (open, idle): (Vec<&Worktree>, Vec<&Worktree>) =
+                    trees.iter().partition(|wt| ids.iter().any(|id| self.tab(*id).is_some_and(|t| t.worktree.as_ref() == Some(&wt.path))));
+                let show_idle = self.idle_worktrees_shown.contains(&folder);
+                let mut rows: Vec<Option<&Worktree>> = open.into_iter().map(Some).collect();
+                if !idle.is_empty() {
+                    rows.push(None);
+                    if show_idle {
+                        rows.extend(idle.iter().copied().map(Some));
+                    }
+                }
+                for row in rows {
+                    let Some(wt) = row else {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
+                        let painter = ui.painter();
+                        if resp.hovered() {
+                            painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                        }
+                        draw_disclosure(painter, rect.left_center() + Vec2::new(s(22.0), 0.0), show_idle, z);
+                        let n = idle.len();
+                        let color = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                        let mut job = egui::text::LayoutJob::single_section(
+                            format!("{n} {} with no tabs", if n == 1 { "worktree" } else { "worktrees" }),
+                            egui::TextFormat::simple(FontId::proportional(s(11.5)), color),
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(34.0) - 8.0);
+                        let galley = painter.layout_job(job);
+                        painter.galley(Pos2::new(rect.left() + s(34.0), rect.center().y - galley.size().y / 2.0), galley, color);
+                        let resp = resp.on_hover_text(if show_idle { "Click to fold these away" } else { "Click to list them" });
+                        if resp.clicked() {
+                            idle_toggle = Some(folder.clone());
+                        }
+                        continue;
+                    };
                     let in_wt: Vec<u64> = ids.iter().copied().filter(|id| self.tab(*id).is_some_and(|t| t.worktree.as_ref() == Some(&wt.path))).collect();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
                     let painter = ui.painter();
@@ -1983,6 +2050,13 @@ impl App {
         if let Some(repo) = worktree_in {
             self.ask_worktree(Some(repo));
         }
+        if let Some(folder) = idle_toggle {
+            if let Some(i) = self.idle_worktrees_shown.iter().position(|f| *f == folder) {
+                self.idle_worktrees_shown.remove(i);
+            } else {
+                self.idle_worktrees_shown.push(folder);
+            }
+        }
         if let Some(id) = wt_open {
             self.activate(id);
         }
@@ -2079,6 +2153,153 @@ impl App {
                 self.show_intro();
             }
         });
+    }
+
+    /// The fleet panel, docked above the footer: every Claude session that
+    /// needs you (longest wait first) or is running (longest first), with how
+    /// long. The header keeps the counts while the panel is folded.
+    fn fleet(&mut self, ui: &mut egui::Ui) {
+        const MAX_ROWS: usize = 8;
+        let z = self.sidebar_zoom;
+        let s = |v: f32| (v * z * 8.0).round() / 8.0;
+        let board = self.overview_board();
+        let waiting = overview::needs_you(&board.items);
+        let running = overview::running(&board.items);
+        let wall = SystemTime::now();
+        let elapsed = |t: Option<SystemTime>| t.map(|t| overview::short_age(wall.duration_since(t).unwrap_or_default()));
+        let width = ui.available_width();
+        let painter = ui.painter().clone();
+        let mut open: Option<u64> = None;
+        let mut fold = false;
+        let mut more = false;
+
+        // A rule between the folder tree and the panel.
+        let top = ui.cursor().top();
+        painter.hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+        ui.add_space(s(4.0));
+
+        // Header: fold arrow, then the counts, lime while anything needs you.
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
+        if resp.hovered() {
+            painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+        }
+        draw_disclosure(&painter, rect.left_center() + Vec2::new(s(9.0), 0.0), !self.fleet_folded, z);
+        let font = FontId::new(s(10.5), FontFamily::Name(render::BOLD_FAMILY.into()));
+        let mut job = egui::text::LayoutJob::default();
+        let part = |job: &mut egui::text::LayoutJob, text: &str, color: Color32| {
+            job.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
+        };
+        if waiting.is_empty() && running.is_empty() {
+            part(&mut job, "ALL QUIET", theme::MUTED);
+        } else {
+            if !waiting.is_empty() {
+                part(&mut job, &format!("{} NEEDS YOU", waiting.len()), theme::LIME);
+            }
+            if !waiting.is_empty() && !running.is_empty() {
+                part(&mut job, "  ·  ", theme::MUTED);
+            }
+            if !running.is_empty() {
+                part(&mut job, &format!("{} RUNNING", running.len()), Color32::from_gray(0xa8));
+            }
+        }
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(24.0));
+        let galley = painter.layout_job(job);
+        painter.galley(Pos2::new(rect.left() + s(20.0), rect.center().y - galley.size().y / 2.0), galley, theme::MUTED);
+        if resp.on_hover_text(if self.fleet_folded { "Show the sessions" } else { "Fold this panel" }).clicked() {
+            fold = true;
+        }
+
+        if !self.fleet_folded {
+            let pill_font = FontId::new(s(9.0), FontFamily::Name(render::BOLD_FAMILY.into()));
+            // Every pill is as wide as the widest, so the names line up.
+            let pill_w = painter.layout_no_wrap("NEEDS YOU".into(), pill_font.clone(), theme::INK).size().x + s(10.0);
+            let rows = waiting.iter().map(|i| (*i, true)).chain(running.iter().map(|i| (*i, false)));
+            for (n, (item, needs)) in rows.enumerate() {
+                if n == MAX_ROWS {
+                    let left = waiting.len() + running.len() - MAX_ROWS;
+                    let r = ui.add(
+                        egui::Label::new(egui::RichText::new(format!("   {left} more  ⌘B")).size(s(10.5)).color(theme::MUTED))
+                            .sense(Sense::click()),
+                    );
+                    more = r.clicked();
+                    break;
+                }
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(22.0)), Sense::click());
+                if self.active == Some(item.id) {
+                    painter.rect_filled(rect, 4.0, theme::SIDEBAR_ACTIVE);
+                } else if resp.hovered() {
+                    painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                }
+                // NEEDS YOU is filled lime; RUNNING is lime on a faint tint.
+                let pill = Rect::from_min_size(Pos2::new(rect.left() + s(4.0), rect.center().y - s(7.5)), Vec2::new(pill_w, s(15.0)));
+                let (fill, ink, word) =
+                    if needs { (theme::LIME, theme::INK, "NEEDS YOU") } else { (theme::LIME.gamma_multiply(0.12), theme::LIME, "RUNNING") };
+                painter.rect_filled(pill, 3.0, fill);
+                painter.text(pill.center(), Align2::CENTER_CENTER, word, pill_font.clone(), ink);
+
+                let time = if needs { elapsed(item.waiting_since) } else { elapsed(item.busy_since) };
+                // The tool it's running, or what it left running: "bash 18s".
+                let tag = match item.state {
+                    overview::State::Working | overview::State::Background => item.detail.clone(),
+                    _ => None,
+                };
+                let mut right = s(6.0);
+                for (text, color) in [(time, theme::MUTED), (tag, Color32::from_gray(0x55))] {
+                    let Some(text) = text else { continue };
+                    let g = painter.layout_no_wrap(text, FontId::proportional(s(10.5)), color);
+                    // A tag gives way before the name does.
+                    if right + g.size().x > (rect.width() - pill_w) / 2.0 {
+                        continue;
+                    }
+                    painter.galley(Pos2::new(rect.right() - right - g.size().x, rect.center().y - g.size().y / 2.0), g.clone(), color);
+                    right += g.size().x + s(5.0);
+                }
+                let name_color = if self.active == Some(item.id) { theme::TEXT } else { Color32::from_gray(0xc0) };
+                // The folder follows the name when both fit; otherwise the
+                // name gets the room.
+                let x = pill.right() + s(7.0);
+                let room = rect.right() - right - x;
+                let line = |folder: bool| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&item.label, 0.0, egui::TextFormat::simple(FontId::proportional(s(12.0)), name_color));
+                    if folder {
+                        job.append(&format!("  {}", item.folder), 0.0, egui::TextFormat::simple(FontId::proportional(s(10.5)), theme::MUTED));
+                    }
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+                    painter.layout_job(job)
+                };
+                let g = line(true);
+                let g = if g.elided { line(false) } else { g };
+                painter.galley(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, name_color);
+
+                let mut tip = format!("{} · {}", item.folder, item.label);
+                if let Some(detail) = &item.detail {
+                    tip.push_str(&format!("\n{detail}"));
+                }
+                if let Some(prompt) = &item.prompt {
+                    tip.push_str(&format!("\nYou asked: {}", truncate(prompt, 120)));
+                }
+                if resp.on_hover_text(tip).clicked() {
+                    open = Some(item.id);
+                }
+            }
+            // Elapsed times tick by the second.
+            if !waiting.is_empty() || !running.is_empty() {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        ui.add_space(s(2.0));
+
+        if fold {
+            self.fleet_folded = !self.fleet_folded;
+            self.mark_dirty();
+        }
+        if let Some(id) = open {
+            self.activate(id);
+        }
+        if more {
+            self.open_dialog(Dialog::Overview(overview::View::new(None)));
+        }
     }
 
     /// The update offer above the footer buttons, while there is one.
@@ -2253,6 +2474,28 @@ impl App {
             logs.insert(id, log);
         }
         self.prompt_logs = logs;
+    }
+
+    /// Esc stops Claude mid-turn without a Stop hook, so the last hook says
+    /// it's still working and the spinner would never stop. The transcript
+    /// records the interruption, so a turn interrupted after its latest hook
+    /// is over: Claude is back at its prompt, waiting on you. The next hook
+    /// takes over as usual.
+    fn settle_interrupts(&mut self) {
+        for tab in &mut self.tabs {
+            if tab.status != Some(AgentStatus::Busy) {
+                continue;
+            }
+            let (Some(hook_at), Some(log)) = (tab.status_at, self.prompt_logs.get(&tab.id)) else { continue };
+            let Some(at) = log.interrupted_at.as_deref() else { continue };
+            if at > prompts::iso(hook_at).as_str() {
+                let now = SystemTime::now();
+                tab.status = Some(AgentStatus::Done);
+                tab.activity = None;
+                tab.waiting_since = Some(now);
+                tab.active_at = Some(now);
+            }
+        }
     }
 
     /// Scroll a tab back to where you asked its `index`th prompt.
@@ -2813,6 +3056,7 @@ impl eframe::App for App {
         if self.last_poll.elapsed() >= POLL_EVERY {
             self.poll();
             self.refresh_prompts();
+            self.settle_interrupts();
             self.last_poll = Instant::now();
         }
         self.step_seek(ctx);
@@ -2891,6 +3135,9 @@ impl eframe::App for App {
                 egui::Panel::bottom("sidebar-footer")
                     .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(2, 6)))
                     .show(ui, |ui| self.footer(ui));
+                egui::Panel::bottom("sidebar-fleet")
+                    .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(0, 0)))
+                    .show(ui, |ui| self.fleet(ui));
                 self.sidebar(ui);
             });
         self.sidebar_rect = sidebar.response.rect;

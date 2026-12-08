@@ -34,11 +34,15 @@ pub struct PromptLog {
     pub model: Option<String>,
     /// The effort level of that reply, e.g. `high`. None for models without one.
     pub effort: Option<String>,
+    /// When you last stopped Claude mid-turn with Esc (transcript timestamp
+    /// format). No hook fires for that, so this is how a turn that never
+    /// reached Stop is known to be over.
+    pub interrupted_at: Option<String>,
 }
 
 impl PromptLog {
     pub fn new(path: PathBuf, session: String) -> PromptLog {
-        PromptLog { path, session, offset: 0, prompts: Vec::new(), model: None, effort: None }
+        PromptLog { path, session, offset: 0, prompts: Vec::new(), model: None, effort: None, interrupted_at: None }
     }
 
     /// Read whatever was appended since last time. Returns true if new
@@ -52,6 +56,7 @@ impl PromptLog {
             self.prompts.clear();
             self.model = None;
             self.effort = None;
+            self.interrupted_at = None;
         }
         if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;
@@ -70,6 +75,9 @@ impl PromptLog {
         if let Some((model, effort)) = lines().rev().find_map(parse_reply) {
             self.model = Some(model);
             self.effort = effort;
+        }
+        if let Some(at) = lines().rev().find_map(parse_interrupt) {
+            self.interrupted_at = Some(at);
         }
         for line in bytes[..end].split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { continue };
@@ -150,6 +158,29 @@ pub fn parse_reply(line: &str) -> Option<(String, Option<String>)> {
         other => other.get("level").and_then(Value::as_str).map(str::to_string),
     });
     Some((model, effort))
+}
+
+/// The time of an interruption, if the line records one: Claude writes a
+/// `user` entry saying "[Request interrupted by user]" (or "…for tool use")
+/// when Esc stops a turn.
+pub fn parse_interrupt(line: &str) -> Option<String> {
+    if !line.contains("[Request interrupted") {
+        return None;
+    }
+    let entry: Value = serde_json::from_str(line).ok()?;
+    if entry.get("type").and_then(Value::as_str) != Some("user") || entry.get("isSidechain") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    let content = entry.get("message")?.get("content")?;
+    let text = match content {
+        Value::String(s) => s.as_str(),
+        Value::Array(blocks) => blocks.iter().find_map(|b| b.get("text").and_then(Value::as_str))?,
+        _ => return None,
+    };
+    if !text.trim_start().starts_with("[Request interrupted") {
+        return None;
+    }
+    entry.get("timestamp").and_then(Value::as_str).map(str::to_string)
 }
 
 /// `claude-opus-5-5` → `Opus 5.5`, `claude-3-5-sonnet-20241022` → `Sonnet 3.5`.
@@ -234,7 +265,12 @@ pub fn latest_transcript(cwd: &Path) -> Option<(PathBuf, String)> {
 /// The current time in the transcript's timestamp format, which compares
 /// correctly as a string.
 pub fn iso_now() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    iso(std::time::SystemTime::now())
+}
+
+/// A time in the transcript's timestamp format.
+pub fn iso(at: std::time::SystemTime) -> String {
+    let now = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let t = now.as_secs() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::gmtime_r(&t, &mut tm) };
@@ -427,5 +463,47 @@ mod tests {
         assert!(now.as_str() > "2026-01-01T00:00:00.000Z");
         assert!(format_time("2020-01-02T03:04:05.000Z").unwrap().contains(':'));
         assert!(format_time("garbage").is_none());
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_000_123);
+        assert_eq!(iso(at), "2025-12-06T05:46:40.123Z");
+    }
+
+    #[test]
+    fn interruptions() {
+        let entry = |v: serde_json::Value| parse_interrupt(&line(v));
+        // As Claude writes it when Esc stops a turn.
+        let esc = entry(serde_json::json!({
+            "type": "user", "isSidechain": false, "timestamp": "2026-12-04T15:22:31.955Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}
+        }));
+        assert_eq!(esc.as_deref(), Some("2026-12-04T15:22:31.955Z"));
+        let tool = entry(serde_json::json!({
+            "type": "user", "timestamp": "2026-12-04T15:22:32.000Z",
+            "message": {"content": "[Request interrupted by user for tool use]"}
+        }));
+        assert!(tool.is_some());
+        // A subagent's, or a prompt that only mentions it, doesn't count.
+        assert!(entry(serde_json::json!({
+            "type": "user", "isSidechain": true, "timestamp": "t",
+            "message": {"content": "[Request interrupted by user]"}
+        })).is_none());
+        assert!(entry(serde_json::json!({
+            "type": "user", "timestamp": "t",
+            "message": {"content": "why does it say [Request interrupted by user]?"}
+        })).is_none());
+
+        let path = std::env::temp_dir().join(format!("huckit-interrupt-{}.jsonl", uuid::Uuid::new_v4()));
+        let stop = |at: &str| {
+            line(serde_json::json!({"type": "user", "timestamp": at, "message": {"content": "[Request interrupted by user]"}})) + "\n"
+        };
+        std::fs::write(&path, stop("2026-12-04T15:00:00.000Z") + &stop("2026-12-04T16:00:00.000Z")).unwrap();
+        let mut log = PromptLog::new(path.clone(), S.into());
+        log.refresh();
+        assert_eq!(log.interrupted_at.as_deref(), Some("2026-12-04T16:00:00.000Z"));
+        // Nothing new keeps the last one.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"{\"type\":\"user\"}\n").unwrap();
+        log.refresh();
+        assert_eq!(log.interrupted_at.as_deref(), Some("2026-12-04T16:00:00.000Z"));
+        let _ = std::fs::remove_file(path);
     }
 }

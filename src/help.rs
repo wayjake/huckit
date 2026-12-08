@@ -184,6 +184,14 @@ fn basics(ui: &mut egui::Ui) {
             ("✎", "The editor."),
         ],
     );
+    section(ui, "The fleet panel");
+    para(
+        ui,
+        "At the bottom of the sidebar: every Claude session that needs you (it finished or is asking, the \
+        longest wait first) or is running (the longest-running first), with how long. Click one to go to \
+        it; opening a finished session takes it off the list, and one asking for a permission stays until \
+        you answer. Click the header to fold the panel down to its counts.",
+    );
     section(ui, "Links");
     para(
         ui,
