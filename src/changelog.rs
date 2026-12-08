@@ -129,8 +129,13 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
         let height = (screen.height() * 0.55).min(480.0).min(screen.height() - 230.0).max(60.0);
         egui::ScrollArea::vertical().id_salt(&entry.version).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             ui.add_space(6.0);
-            for block in &entry.blocks {
+            for (i, block) in entry.blocks.iter().enumerate() {
                 match block {
+                    // The entry's first line says what the release is about.
+                    Block::Para(text) if i == 0 => {
+                        ui.add(egui::Label::new(RichText::new(text).size(15.5).color(theme::TEXT)).wrap());
+                        ui.add_space(10.0);
+                    }
                     Block::Heading(text) => {
                         ui.add_space(6.0);
                         ui.label(RichText::new(text).size(14.5).strong().color(theme::TEXT));
@@ -253,6 +258,13 @@ mod tests {
     fn changelog_has_this_version_first() {
         let entries = entries();
         assert_eq!(entries[0].version, crate::update::VERSION, "add a CHANGELOG.md entry for this version");
-        assert!(entries.iter().all(|e| crate::update::Version::parse(&e.version).is_some() && !e.blocks.is_empty()));
+        for e in &entries {
+            assert!(crate::update::Version::parse(&e.version).is_some(), "{}: not a version", e.version);
+            assert!(
+                matches!(e.blocks.first(), Some(Block::Para(_))) && e.blocks.len() > 1,
+                "{}: start with one line on what the release is about, then its points",
+                e.version
+            );
+        }
     }
 }

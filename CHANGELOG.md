@@ -4,9 +4,11 @@ What changed in each Huckit release, newest first. The app has this file
 built in: the first time it opens after an install or an update, it shows the
 entry for its version, and the window steps back through the older ones.
 
-Each entry starts with `## <version> · <date>`. Under it, `- ` starts a
-point (wrapped lines are indented two spaces), `**bold**` and `` `code` ``
-work, and a line on its own is a paragraph.
+Each entry starts with `## <version> · <date>`, then one line that says what
+the release is about. What's new and the GitHub release notes
+(`scripts/release-notes.py`) both lead with it. Under it, `- ` starts a point
+(wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
+a line on its own is a paragraph.
 
 ## 0.1.0-beta.7 · 2026-12-08
 
@@ -22,6 +24,8 @@ work, and a line on its own is a paragraph.
 
 ## 0.1.0-beta.6 · 2026-12-08
 
+See which sessions need you and which are still running, right in the sidebar.
+
 - **Fleet panel.** The bottom of the sidebar lists every Claude session that
   needs you and every one that's running, with how long it's been. Click one
   to go to it. Click the panel's header to fold it down to its counts.
@@ -34,6 +38,8 @@ work, and a line on its own is a paragraph.
   Claude reports that it's idle.
 
 ## 0.1.0-beta.5 · 2026-12-07
+
+One screen for every Claude session, and a way to review what a worktree changed.
 
 - **Overview (⌘B).** One screen shows every Claude session: the ones
   waiting on you (longest wait first), the ones working, your recent
@@ -53,11 +59,15 @@ work, and a line on its own is a paragraph.
 
 ## 0.1.0-beta.4 · 2026-12-04
 
+Huckit now shows what changed after each update.
+
 - **What's new.** After an update, Huckit opens this window to show what
   changed. ← and → step through earlier releases. Open it again any time
   from Help, or by right-clicking the version label in the sidebar.
 
 ## 0.1.0-beta.3 · 2026-12-04
+
+Updates now download in the background and install when you quit.
 
 - **Updates install themselves.** Huckit checks for a new release every hour,
   and when you come back to its window after a while. It downloads the
@@ -68,6 +78,8 @@ work, and a line on its own is a paragraph.
 - Turn **Update automatically** off in Preferences (⌘,) to be asked instead.
 
 ## 0.1.0-beta.2 · 2026-12-04
+
+Worktrees show up in the sidebar, and each session shows what Claude is doing.
 
 - **Worktrees in the sidebar.** A git worktree is listed under the repo it
   belongs to, with the tabs working in it under it, including a Claude
@@ -91,6 +103,8 @@ work, and a line on its own is a paragraph.
 
 ## 0.1.0-beta.1 · 2026-12-04
 
+The editor gets Vim keys, and Huckit gets Preferences and Help.
+
 - **Vim keys in the editor.** Choose Standard or Vim keys. Vim keys give you
   Normal, Insert and Visual modes, counts, motions, `d` `c` `y` with text
   objects, `.` to repeat, `/` search, and `:w` `:q` `:wq`. ⌘S, ⌘Z and ⌘F work
@@ -103,7 +117,11 @@ work, and a line on its own is a paragraph.
 
 ## 0.1.0-alpha.5 · 2026-12-03
 
-- **nu-shell is now Huckit**, with a new icon to match.
+nu-shell is now Huckit, with a text editor and a folder picker.
+
+- **nu-shell is now Huckit**, with a new icon to match. nu-shell can't update
+  itself to Huckit, so install this one by hand. On first launch Huckit copies
+  nu-shell's saved tabs over. Then delete `nu-shell.app`.
 - **Text editor.** ⌘O opens an editor tab for the current folder, with a file
   tree on the right.
 - **Folder picker.** ⌘N opens a new shell in a folder you pick: recent
@@ -113,16 +131,22 @@ work, and a line on its own is a paragraph.
 
 ## 0.1.0-alpha.4 · 2026-12-02
 
+Signed by Apple, and ⌘-click opens links.
+
 - **Signed and notarized** by Apple, so a first install opens without a
   Gatekeeper warning.
 - **⌘-click links.** Hold ⌘ to see links underlined, and ⌘-click to open one.
 
 ## 0.1.0-alpha.3 · 2026-12-02
 
+Huckit can update itself from inside the app.
+
 - **Updates from inside the app.** New releases are offered in the sidebar
   footer, checked against GitHub's checksum, and installed with one click.
 
 ## 0.1.0-alpha.2 · 2026-12-02
+
+A resizable sidebar, folders that fold away, and model badges on Claude tabs.
 
 - **Resizable sidebar.** Drag its right edge.
 - **Model and effort** badges on the open Claude tab.
@@ -131,7 +155,8 @@ work, and a line on its own is a paragraph.
 
 ## 0.1.0-alpha.1 · 2026-12-01
 
-- The first build: a terminal whose tabs sort themselves by project, with
-  ⌘T for a shell, ⌘E for Claude, ⌘D to fork a session, and ⌘P for what you
-  asked it.
+The first build.
+
+- A terminal whose tabs sort themselves by project, with ⌘T for a shell, ⌘E
+  for Claude, ⌘D to fork a session, and ⌘P for what you asked it.
 - Tabs and Claude sessions come back after a restart.
