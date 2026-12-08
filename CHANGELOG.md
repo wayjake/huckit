@@ -12,6 +12,9 @@ a line on its own is a paragraph.
 
 ## 0.1.0-beta.7 · 2026-12-08
 
+A Claude you start by typing `claude` now shows its status, and Control-click
+opens menus.
+
 - **Status for a claude you type.** A Claude you start by typing `claude` in
   a tab couldn't show its status, so it never appeared in the fleet panel.
   When the panel sees one, it offers to add Huckit's status hooks to
