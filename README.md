@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Every Claude session, sorted by project.</h3>
+<h3 align="center">Send every Claude. Stay in control.</h3>
 
 <p align="center">
   A macOS terminal for running many Claude Code sessions at once.<br>
@@ -20,6 +20,16 @@ Running one Claude is easy. Running six across four repos means remembering
 which tab is which, which one is waiting on you, and what you asked it an hour
 ago. Huckit keeps track of that for you, so you can keep more sessions going
 without losing the thread.
+
+## Why "Huckit"
+
+In off-road, to huck it is to point a truck or a dune buggy at a jump and
+launch it as far as it'll go. It looks reckless, but the drivers who go
+farthest are strapped into racing harnesses, running long-travel suspension,
+and know where they'll land. Huckit is that gear for Claude Code. It doesn't
+slow Claude down or drive for you. It shows you which session needs you, lets
+you fork or isolate the risky idea, and brings everything back after a quit or
+an update.
 
 ## What you get
 
