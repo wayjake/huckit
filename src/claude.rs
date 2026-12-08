@@ -135,6 +135,9 @@ pub struct HookState {
     pub session_id: Option<String>,
     pub transcript: Option<PathBuf>,
     pub message: Option<String>,
+    /// Claude is asking you something it can't go on without, such as a
+    /// permission prompt. Not its reminder that it's idle (`idle_prompt`).
+    pub asking: bool,
     /// Claude's own working folder. It differs from the shell's after
     /// `claude --worktree`, which moves Claude into the new worktree.
     pub cwd: Option<PathBuf>,
@@ -237,6 +240,7 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
     let text = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_string);
 
     let activity = if event == "PreToolUse" { Activity::tool(&payload) } else { None };
+    let asking = event == "Notification" && is_asking(&payload);
     // The last turn's Stop, unless a turn has started since. A Notification
     // that Claude is idle can come after it, so it needn't be the latest.
     let stop = events.iter().find(|(e, ..)| *e == "Stop");
@@ -253,11 +257,22 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         session_id: text("session_id"),
         transcript: text("transcript_path").map(PathBuf::from),
         message: text("message"),
+        asking,
         cwd: text("cwd").map(PathBuf::from),
         activity,
         background,
         changed_at,
     })
+}
+
+/// A Notification that needs an answer, as opposed to the one Claude sends
+/// after a minute at its prompt. Builds without `notification_type` are told
+/// apart by the message.
+fn is_asking(payload: &Value) -> bool {
+    match payload.get("notification_type").and_then(Value::as_str) {
+        Some(kind) => kind != "idle_prompt",
+        None => !payload.get("message").and_then(Value::as_str).is_some_and(|m| m.contains("waiting for your input")),
+    }
 }
 
 pub fn clear_hook_state(dir: &Path, tab: &str) {
@@ -281,6 +296,15 @@ pub fn transcript_path(cwd: &Path, session: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_is_not_the_idle_reminder() {
+        assert!(is_asking(&json!({"notification_type": "permission_prompt", "message": "Claude needs your permission"})));
+        assert!(!is_asking(&json!({"notification_type": "idle_prompt", "message": "Claude is waiting for your input"})));
+        // Builds without the type.
+        assert!(is_asking(&json!({"message": "Claude needs your permission to use Bash"})));
+        assert!(!is_asking(&json!({"message": "Claude is waiting for your input"})));
+    }
 
     #[test]
     fn fork_args_pick_the_child_id() {

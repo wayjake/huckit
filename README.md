@@ -259,6 +259,19 @@ The current tool comes from PreToolUse. The background list comes from the
 background task finishes, so the list is as of the last turn; Claude usually
 takes another turn when one finishes, which refreshes it.
 
+Esc stops a turn without firing Stop, so on its own the last hook would
+still say Claude is working. Claude records the interruption in the
+transcript, and a turn interrupted after its latest hook counts as over.
+
+**Fleet panel.** The bottom of the sidebar lists every Claude session that
+**needs you** (its turn is over or it's asking; the longest wait first) or
+is **running** a turn (the longest-running first), each with how long and
+what it's running or left running in the background. Click one to go to it.
+Opening a finished session takes it off the list; one asking for a
+permission stays until you answer. Click the header to fold the panel down
+to its counts, such as `1 NEEDS YOU · 2 RUNNING`; it stays folded across
+restarts. Past eight sessions, the last line opens the overview (⌘B).
+
 Hooks also report the live session ID, which changes on `/clear`, so fork
 always forks what's on screen.
 

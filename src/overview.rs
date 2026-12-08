@@ -82,6 +82,14 @@ pub struct Item {
     pub waiting_since: Option<SystemTime>,
     /// When it last did something: started or finished a turn, or asked.
     pub active_at: Option<SystemTime>,
+    /// When its current (or latest) turn began.
+    pub busy_since: Option<SystemTime>,
+    /// It finished or asked while you were elsewhere, and you haven't opened
+    /// it since.
+    pub unseen: bool,
+    /// It's asking for something, such as a permission, and stays listed
+    /// until you answer.
+    pub asking: bool,
     /// The latest thing you asked it.
     pub prompt: Option<String>,
     /// What it's doing now ("bash", "2 agents"), or what it's asking.
@@ -118,6 +126,28 @@ pub fn working(items: &[Item]) -> Vec<&Item> {
     list
 }
 
+/// The fleet panel's NEEDS YOU: sessions whose turn is over, the longest
+/// wait first. That includes one that left work in the background; its turn
+/// is still over, and Claude is back at its prompt. Opening a finished one
+/// clears it; one that's asking stays until you answer.
+pub fn needs_you(items: &[Item]) -> Vec<&Item> {
+    let mut list: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.state.waiting() || i.state == State::Background)
+        .filter(|i| i.unseen || i.asking)
+        .collect();
+    list.sort_by_key(|i| (i.waiting_since.is_none(), i.waiting_since));
+    list
+}
+
+/// The fleet panel's RUNNING: sessions in the middle of a turn, the
+/// longest-running first. Its order doesn't shuffle as tools come and go.
+pub fn running(items: &[Item]) -> Vec<&Item> {
+    let mut list: Vec<&Item> = items.iter().filter(|i| i.state == State::Working).collect();
+    list.sort_by_key(|i| (i.busy_since.is_none(), i.busy_since));
+    list
+}
+
 /// Every session, the most recently active first.
 pub fn recent(items: &[Item]) -> Vec<&Item> {
     let mut list: Vec<&Item> = items.iter().collect();
@@ -135,6 +165,11 @@ pub fn age(d: Duration) -> String {
         60..=1439 => format!("{}h", m / 60),
         _ => format!("{}d", m / 1440),
     }
+}
+
+/// For the fleet panel, which ticks: "12s" under a minute, then as `age`.
+pub fn short_age(d: Duration) -> String {
+    if d.as_secs() < 60 { format!("{}s", d.as_secs()) } else { age(d) }
 }
 
 fn since(t: Option<SystemTime>, now: SystemTime) -> Option<String> {
@@ -619,6 +654,9 @@ mod tests {
             state,
             waiting_since: waiting.map(at),
             active_at: active.map(at),
+            busy_since: None,
+            unseen: true,
+            asking: false,
             prompt: None,
             detail: None,
         }
@@ -649,6 +687,35 @@ mod tests {
         assert_eq!(ids, [3]);
         let ids: Vec<u64> = recent(&items).iter().map(|i| i.id).collect();
         assert_eq!(ids, [3, 1, 2, 4]);
+    }
+
+    #[test]
+    fn running_is_longest_first() {
+        let at = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        let mut items = vec![
+            item(1, State::Working, None, Some(900)),
+            item(2, State::Background, None, Some(100)),
+            item(3, State::Working, None, Some(500)),
+            item(4, State::Done, Some(50), Some(50)),
+        ];
+        items[0].busy_since = at(200);
+        items[1].busy_since = at(50);
+        items[2].busy_since = None;
+        let ids: Vec<u64> = running(&items).iter().map(|i| i.id).collect();
+        assert_eq!(ids, [1, 3]);
+        // A turn that's over is waiting on you, background work or not.
+        items[1].waiting_since = at(60);
+        let ids: Vec<u64> = needs_you(&items).iter().map(|i| i.id).collect();
+        assert_eq!(ids, [4, 2]);
+        // Opened since: gone, unless it's asking for something.
+        items[3].unseen = false;
+        let ids: Vec<u64> = needs_you(&items).iter().map(|i| i.id).collect();
+        assert_eq!(ids, [2]);
+        items[3].asking = true;
+        let ids: Vec<u64> = needs_you(&items).iter().map(|i| i.id).collect();
+        assert_eq!(ids, [4, 2]);
+        assert_eq!(short_age(Duration::from_secs(12)), "12s");
+        assert_eq!(short_age(Duration::from_secs(240)), "4m");
     }
 
     #[test]

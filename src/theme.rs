@@ -16,6 +16,10 @@ pub const CLAUDE: Color32 = Color32::from_rgb(0xd9, 0x77, 0x57);
 pub const BUSY: Color32 = Color32::from_rgb(0xe5, 0xc0, 0x7b);
 pub const DONE: Color32 = Color32::from_rgb(0x98, 0xc3, 0x79);
 pub const NEEDS_INPUT: Color32 = Color32::from_rgb(0xff, 0x8f, 0x5a);
+/// Huckit's brand green, as on the site. The fleet panel's status pills.
+pub const LIME: Color32 = Color32::from_rgb(0xce, 0xf9, 0x32);
+/// The site's near-black, for text on lime.
+pub const INK: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0b);
 
 const ANSI: [[u8; 3]; 16] = [
     [0x1d, 0x20, 0x26], // black
