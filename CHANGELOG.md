@@ -8,6 +8,19 @@ Each entry starts with `## <version> · <date>`. Under it, `- ` starts a
 point (wrapped lines are indented two spaces), `**bold**` and `` `code` ``
 work, and a line on its own is a paragraph.
 
+## 0.1.0-beta.6 · 2026-12-08
+
+- **Fleet panel.** The bottom of the sidebar lists every Claude session that
+  needs you and every one that's running, with how long it's been. Click one
+  to go to it. Click the panel's header to fold it down to its counts.
+- **Opening a session clears it.** A session that finished while you were
+  elsewhere stays under NEEDS YOU until you open it. One asking for a
+  permission stays until you answer.
+- The spinner stops when you press Esc to interrupt Claude. Before, it kept
+  spinning until your next prompt.
+- A session you've already opened isn't marked again a minute later, when
+  Claude reports that it's idle.
+
 ## 0.1.0-beta.5 · 2026-12-07
 
 - **Overview (⌘B).** One screen shows every Claude session: the ones
