@@ -249,6 +249,8 @@ pub struct App {
     /// Where the sidebar and the ⌘P panel were drawn last frame.
     sidebar_rect: Rect,
     prompts_rect: Option<Rect>,
+    /// A Control-click turned into a right-click, until its release.
+    ctrl_click: bool,
     metrics: Option<Metrics>,
     waker: Waker,
     hooks_dir: PathBuf,
@@ -370,6 +372,7 @@ impl App {
             prompts_zoom: 1.0,
             sidebar_rect: Rect::NOTHING,
             prompts_rect: None,
+            ctrl_click: false,
             metrics: None,
             waker,
             hooks_dir,
@@ -3099,6 +3102,10 @@ impl eframe::App for App {
         if snapshot::inject_pending() {
             raw_input.events.extend(snapshot::take_injected());
         }
+        // The rects are last frame's, which is where the pointer was aimed.
+        let (sidebar, prompts) = (self.sidebar_rect, self.prompts_rect);
+        let menus = |p: Pos2| sidebar.contains(p) || prompts.is_some_and(|r| r.contains(p));
+        input::control_click_as_secondary(&mut raw_input.events, &mut self.ctrl_click, menus);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
