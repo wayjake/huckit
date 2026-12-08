@@ -53,6 +53,10 @@ pub struct Saved {
     /// header.
     #[serde(default)]
     pub fleet_folded: bool,
+    /// You said no to adding our hooks to Claude's own settings, so the fleet
+    /// panel doesn't ask again. Preferences can still add them.
+    #[serde(default)]
+    pub user_hooks_declined: bool,
 }
 
 /// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.

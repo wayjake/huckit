@@ -63,9 +63,16 @@ pub enum ClaudeLaunch {
 }
 
 impl ClaudeLaunch {
-    /// The arguments to pass to `claude`. `session` is the ID the new process
-    /// will run under.
+    /// The arguments to pass to `claude`, with our hooks. `session` is the ID
+    /// the new process will run under.
+    #[cfg(test)]
     pub fn args(&self, session: &str) -> Vec<String> {
+        self.args_with(session, true)
+    }
+
+    /// The same, adding our hooks with `--settings` or not. They're left out
+    /// while they're in the user's own settings, which every Claude reads.
+    pub fn args_with(&self, session: &str, hooks: bool) -> Vec<String> {
         let mut args: Vec<String> = match self {
             ClaudeLaunch::New | ClaudeLaunch::Worktree { .. } => vec!["--session-id".into(), session.into()],
             ClaudeLaunch::Fork { parent: Some(parent), .. } => vec![
@@ -88,8 +95,10 @@ impl ClaudeLaunch {
             args.push("--name".into());
             args.push(name.clone());
         }
-        args.push("--settings".into());
-        args.push(hook_settings());
+        if hooks {
+            args.push("--settings".into());
+            args.push(hook_settings());
+        }
         // Last, since its name is optional and would take the next argument.
         if let ClaudeLaunch::Worktree { name } = self {
             args.push("--worktree".into());
@@ -98,10 +107,15 @@ impl ClaudeLaunch {
         args
     }
 
+    #[cfg(test)]
+    pub fn command_line(&self, session: &str) -> String {
+        self.command_line_with(session, true)
+    }
+
     /// A shell command line that runs Claude and then leaves the user at a
     /// shell in the same folder, so quitting Claude doesn't close the tab.
-    pub fn command_line(&self, session: &str) -> String {
-        let args: Vec<String> = self.args(session).iter().map(|a| sh_quote(a)).collect();
+    pub fn command_line_with(&self, session: &str, hooks: bool) -> String {
+        let args: Vec<String> = self.args_with(session, hooks).iter().map(|a| sh_quote(a)).collect();
         format!("claude {}; exec \"$SHELL\" -l", args.join(" "))
     }
 }
@@ -110,19 +124,130 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// The hook command for one event. It writes the payload where we read it,
+/// but only for a Claude in one of our tabs (`HUCKIT_TAB_ID` is set), and not
+/// for a `claude -p` or SDK session that one starts as a tool. That inherits
+/// the tab's variables too, and would take the tab over: its status, and the
+/// session a fork or a restart picks up. Claude sets `CLAUDE_CODE_ENTRYPOINT`
+/// to `cli` for an interactive session and `sdk-…` for those.
+fn hook_command(event: &str) -> String {
+    format!(
+        r#"[ -n "${TAB_ENV}" ] && case "$CLAUDE_CODE_ENTRYPOINT" in sdk*) false;; esac && cat > "${HOOKS_ENV}/${TAB_ENV}.{event}.json" || cat > /dev/null"#
+    )
+}
+
 /// The `--settings` JSON that installs our status hooks.
 pub fn hook_settings() -> String {
     let mut hooks = serde_json::Map::new();
     for (event, _) in EVENTS {
-        let command = format!(
-            r#"[ -n "${TAB_ENV}" ] && cat > "${HOOKS_ENV}/${TAB_ENV}.{event}.json" || cat > /dev/null"#
-        );
-        hooks.insert(
-            event.to_string(),
-            json!([{ "hooks": [{ "type": "command", "command": command }] }]),
-        );
+        hooks.insert(event.to_string(), json!([{ "hooks": [{ "type": "command", "command": hook_command(event) }] }]));
     }
     json!({ "hooks": hooks }).to_string()
+}
+
+// ---- hooks in the user's own settings ----------------------------------
+//
+// A `claude` typed at a shell prompt doesn't get `--settings`, so it can't
+// report its status. With the user's go-ahead we add the same hooks to their
+// `~/.claude/settings.json`, which every Claude reads. The command does
+// nothing outside our tabs, so other terminals are unaffected.
+
+/// Claude's user settings: `$CLAUDE_CONFIG_DIR/settings.json`, or
+/// `~/.claude/settings.json`.
+pub fn user_settings_path() -> Option<PathBuf> {
+    let dir = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".claude"),
+    };
+    Some(dir.join("settings.json"))
+}
+
+/// A hook group we put there, by any version: its command writes to our hooks
+/// folder.
+fn is_ours(group: &Value) -> bool {
+    let marker = format!("${HOOKS_ENV}/");
+    group
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| hooks.iter().any(|h| h.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(&marker))))
+}
+
+/// The settings have this version's hooks for every event we listen to.
+pub fn has_user_hooks(settings: &Value) -> bool {
+    EVENTS.iter().all(|(event, _)| {
+        let command = hook_command(event);
+        settings
+            .get("hooks")
+            .and_then(|h| h.get(*event))
+            .and_then(Value::as_array)
+            .is_some_and(|groups| {
+                groups.iter().any(|g| {
+                    g.get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hs| hs.iter().any(|h| h.get("command").and_then(Value::as_str) == Some(&command)))
+                })
+            })
+    })
+}
+
+/// Add our hooks to the settings (`on`), or take them out. Hooks of our own
+/// from an older version are replaced; anything else is left as it is. An
+/// event, or the `hooks` object, that ends up empty is removed.
+pub fn set_hooks_in(settings: &mut Value, on: bool) -> Result<(), String> {
+    let Some(root) = settings.as_object_mut() else { return Err("it isn't a JSON object".into()) };
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let Some(hooks) = hooks.as_object_mut() else { return Err("its \"hooks\" isn't an object".into()) };
+    for (event, _) in EVENTS {
+        let groups = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
+        let Some(groups) = groups.as_array_mut() else { return Err(format!("its \"{event}\" hooks aren't a list")) };
+        groups.retain(|g| !is_ours(g));
+        if on {
+            groups.push(json!({ "hooks": [{ "type": "command", "command": hook_command(event) }] }));
+        }
+    }
+    hooks.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
+    Ok(())
+}
+
+/// Our hooks are in the user's settings now.
+pub fn user_hooks_installed() -> bool {
+    let Some(path) = user_settings_path() else { return false };
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| has_user_hooks(&v))
+}
+
+/// Add our hooks to the user's settings, or take them out. The file is
+/// rewritten in place (through a symlink, if it is one) with its keys in the
+/// same order, after the first change is backed up to `backup`. A file that
+/// isn't valid JSON is left alone.
+pub fn set_user_hooks(on: bool, backup: &Path) -> Result<(), String> {
+    let path = user_settings_path().ok_or("no home folder")?;
+    let shown = crate::state::tildify(&path);
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("couldn't read {shown}: {e}")),
+    };
+    let mut settings: Value = if text.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&text).map_err(|e| format!("{shown} isn't valid JSON ({e}), so it was left alone"))?
+    };
+    set_hooks_in(&mut settings, on).map_err(|e| format!("{shown} was left alone: {e}"))?;
+    if !text.is_empty() && !backup.exists() {
+        std::fs::write(backup, &text).map_err(|e| format!("couldn't back up {shown}: {e}"))?;
+    }
+    let out = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n";
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
+    }
+    // Write beside it, then rename, so Claude never reads half a file.
+    let tmp = path.with_extension("json.huckit-tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("couldn't write {shown}: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("couldn't write {shown}: {e}"))
 }
 
 pub fn hooks_dir() -> PathBuf {
@@ -296,6 +421,88 @@ pub fn transcript_path(cwd: &Path, session: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_settings_flag_while_the_hooks_are_in_claudes_own() {
+        let with = ClaudeLaunch::New.args_with("S", true);
+        assert!(with.contains(&"--settings".to_string()));
+        let without = ClaudeLaunch::New.args_with("S", false);
+        assert_eq!(without, ["--session-id", "S"]);
+        assert!(!ClaudeLaunch::New.command_line_with("S", false).contains("--settings"));
+    }
+
+    #[test]
+    fn user_hooks_merge_and_come_out_cleanly() {
+        let theirs = json!({
+            "model": "opus",
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }],
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "audit" }] }]
+            },
+            "permissions": { "allow": ["Bash(ls:*)"] }
+        });
+        let mut s = theirs.clone();
+        assert!(!has_user_hooks(&s));
+        set_hooks_in(&mut s, true).unwrap();
+        assert!(has_user_hooks(&s));
+        // Their keys keep their order, and their hooks stay first.
+        let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["model", "hooks", "permissions"]);
+        assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        // Twice is the same as once.
+        let once = s.clone();
+        set_hooks_in(&mut s, true).unwrap();
+        assert_eq!(s, once);
+        // Out again: exactly what they had.
+        set_hooks_in(&mut s, false).unwrap();
+        assert_eq!(s, theirs);
+
+        // An older version's command is replaced, not added to.
+        let old = r#"[ -n "$HUCKIT_TAB_ID" ] && cat > "$HUCKIT_HOOKS/$HUCKIT_TAB_ID.Stop.json" || cat > /dev/null"#;
+        let mut s = json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": old }] }] } });
+        set_hooks_in(&mut s, true).unwrap();
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(has_user_hooks(&s));
+        // Nothing of theirs: the hooks object goes too.
+        set_hooks_in(&mut s, false).unwrap();
+        assert_eq!(s, json!({}));
+
+        assert!(set_hooks_in(&mut json!([]), true).is_err());
+        assert!(set_hooks_in(&mut json!({ "hooks": [] }), true).is_err());
+    }
+
+    /// The command itself, in a shell: it writes for a Claude in a tab, and
+    /// not for one outside a tab or a `claude -p` started inside one.
+    #[test]
+    fn hook_command_writes_only_for_a_tabs_own_claude() {
+        let dir = std::env::temp_dir().join(format!("huckit-hookcmd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |tab: Option<&str>, entry: Option<&str>| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(hook_command("Stop")).env_remove(TAB_ENV).env_remove("CLAUDE_CODE_ENTRYPOINT");
+            cmd.env(HOOKS_ENV, &dir).stdin(std::process::Stdio::piped());
+            if let Some(tab) = tab {
+                cmd.env(TAB_ENV, tab);
+            }
+            if let Some(entry) = entry {
+                cmd.env("CLAUDE_CODE_ENTRYPOINT", entry);
+            }
+            let mut child = cmd.spawn().unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"{\"x\":1}").unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        run(Some("a"), Some("cli"));
+        run(Some("b"), None);
+        run(Some("c"), Some("sdk-cli"));
+        run(None, Some("cli"));
+        let mut written: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        written.sort();
+        assert_eq!(written, ["a.Stop.json", "b.Stop.json"]);
+        assert_eq!(std::fs::read_to_string(dir.join("a.Stop.json")).unwrap(), "{\"x\":1}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn asking_is_not_the_idle_reminder() {
