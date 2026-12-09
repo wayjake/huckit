@@ -10,6 +10,30 @@ the release is about. What's new and the GitHub release notes
 (wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
 a line on its own is a paragraph.
 
+## 0.1.0-beta.8 · 2026-12-09
+
+Huckit comes in light, ⌃Tab jumps between Claude sessions, and Caps Lock is
+Esc in the editor.
+
+- **Light or dark.** Pick System, Dark or Light in Preferences (⌘,). System
+  follows macOS as it changes, and open editor tabs switch with the window.
+  Claude Code keeps its own colors: pick a matching one with `/theme` in
+  Claude.
+- **⌃Tab goes to the next Claude.** ⌃Tab and ⌃⇧Tab now step through the tabs
+  running Claude, across every folder, in sidebar order. Moving between
+  folders, which ⌃Tab used to do, is now ⌃⌥Tab and ⌃⌥⇧Tab.
+- **Caps Lock is Esc in the editor.** While an editor tab is in front, Caps
+  Lock sends Esc. Huckit remaps the key for the whole Mac with `hidutil`, and
+  puts it back as soon as you switch to another tab or app, or quit. If you
+  already remap Caps Lock, yours is left alone. Turn it off in Preferences.
+- **Review only what changed.** When you open a worktree's changes, the file
+  tree lists only the changed files. Click **changed** above it, or press
+  ⌘L, to see every file.
+- **Choose when the Overview opens.** After 1 to 60 minutes away, in
+  Preferences.
+- Small text is larger and easier to read, buttons and checkboxes have
+  outlines, and Tab moves between the controls in Preferences.
+
 ## 0.1.0-beta.7 · 2026-12-08
 
 A Claude you start by typing `claude` now shows its status, and Control-click
