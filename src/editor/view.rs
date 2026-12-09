@@ -17,27 +17,74 @@ use super::highlight::{self, Kind};
 use super::vim::Mode;
 use super::{App, Button, Tone, View};
 
-const BAR: Color = Color::Rgb(0x1a, 0x1d, 0x23);
-const PANEL: Color = Color::Rgb(0x0f, 0x10, 0x14);
-const SELECTION: Color = Color::Rgb(0x33, 0x3d, 0x52);
-const MATCH: Color = Color::Rgb(0x4a, 0x41, 0x26);
-const MUTED: Color = Color::Rgb(0x6b, 0x72, 0x80);
-const FAINT: Color = Color::Rgb(0x3e, 0x44, 0x51);
-const TEXT: Color = Color::Rgb(0xd8, 0xdb, 0xe2);
-const ACCENT: Color = Color::Rgb(0xd9, 0x77, 0x57);
-const FOLDER: Color = Color::Rgb(0x7c, 0xc5, 0xff);
-const WARN: Color = Color::Rgb(0xe5, 0xc0, 0x7b);
-const ERROR: Color = Color::Rgb(0xff, 0x7a, 0x85);
-const GOOD: Color = Color::Rgb(0x98, 0xc3, 0x79);
-/// Behind lines changed since the base branch.
-const ADDED_BG: Color = Color::Rgb(0x1a, 0x29, 0x1d);
-const MODIFIED_BG: Color = Color::Rgb(0x2a, 0x26, 0x18);
+/// The editor's colors. It draws light when Huckit does (`theme::is_light`,
+/// which the editor sets from the state file).
+struct Ink {
+    bar: Color,
+    panel: Color,
+    selection: Color,
+    search_match: Color,
+    muted: Color,
+    /// Separators and line numbers, below text contrast on purpose.
+    faint: Color,
+    text: Color,
+    accent: Color,
+    /// Text on `accent`.
+    on_accent: Color,
+    folder: Color,
+    warn: Color,
+    error: Color,
+    good: Color,
+    /// Behind lines changed since the base branch.
+    added_bg: Color,
+    modified_bg: Color,
+}
+
+const DARK: Ink = Ink {
+    bar: Color::Rgb(0x1a, 0x1d, 0x23),
+    panel: Color::Rgb(0x0f, 0x10, 0x14),
+    selection: Color::Rgb(0x2e, 0x37, 0x4a),
+    search_match: Color::Rgb(0x3d, 0x36, 0x20),
+    muted: Color::Rgb(0x9a, 0xa1, 0xad),
+    faint: Color::Rgb(0x3e, 0x44, 0x51),
+    text: Color::Rgb(0xd8, 0xdb, 0xe2),
+    accent: Color::Rgb(0xd9, 0x77, 0x57),
+    on_accent: Color::Rgb(0x14, 0x16, 0x1b),
+    folder: Color::Rgb(0x7c, 0xc5, 0xff),
+    warn: Color::Rgb(0xe5, 0xc0, 0x7b),
+    error: Color::Rgb(0xff, 0x7a, 0x85),
+    good: Color::Rgb(0x98, 0xc3, 0x79),
+    added_bg: Color::Rgb(0x1a, 0x29, 0x1d),
+    modified_bg: Color::Rgb(0x2a, 0x26, 0x18),
+};
+
+const LIGHT: Ink = Ink {
+    bar: Color::Rgb(0xe6, 0xe9, 0xee),
+    panel: Color::Rgb(0xf1, 0xf2, 0xf5),
+    selection: Color::Rgb(0xc9, 0xd7, 0xf0),
+    search_match: Color::Rgb(0xf6, 0xe2, 0x9c),
+    muted: Color::Rgb(0x56, 0x5d, 0x6a),
+    faint: Color::Rgb(0xb4, 0xb9, 0xc2),
+    text: Color::Rgb(0x1f, 0x23, 0x28),
+    accent: Color::Rgb(0xa8, 0x46, 0x24),
+    on_accent: Color::Rgb(0xff, 0xff, 0xff),
+    folder: Color::Rgb(0x26, 0x5d, 0xd4),
+    warn: Color::Rgb(0x85, 0x5a, 0x00),
+    error: Color::Rgb(0xc4, 0x1a, 0x3a),
+    good: Color::Rgb(0x2e, 0x6e, 0x22),
+    added_bg: Color::Rgb(0xdc, 0xf1, 0xdc),
+    modified_bg: Color::Rgb(0xf6, 0xec, 0xcc),
+};
+
+fn ink() -> &'static Ink {
+    if crate::theme::is_light() { &LIGHT } else { &DARK }
+}
 
 fn status_color(status: Status) -> Color {
     match status {
-        Status::Added => GOOD,
-        Status::Modified => WARN,
-        Status::Deleted => ERROR,
+        Status::Added => ink().good,
+        Status::Modified => ink().warn,
+        Status::Deleted => ink().error,
     }
 }
 
@@ -60,13 +107,26 @@ fn review_label(changes: &Changes) -> String {
 
 fn kind_style(kind: Kind) -> Style {
     let fg = |r, g, b| Style::new().fg(Color::Rgb(r, g, b));
+    if crate::theme::is_light() {
+        return match kind {
+            Kind::Keyword => fg(0xa0, 0x26, 0xa4),
+            Kind::Type => fg(0x95, 0x65, 0x00),
+            Kind::Function => fg(0x26, 0x5d, 0xd4),
+            Kind::String => fg(0x2e, 0x7d, 0x32),
+            Kind::Number | Kind::Constant => fg(0xa3, 0x4e, 0x00),
+            Kind::Comment => fg(0x6a, 0x71, 0x7d).add_modifier(Modifier::ITALIC),
+            Kind::Attr => fg(0x0b, 0x76, 0x8a),
+            Kind::Tag => fg(0xc4, 0x1a, 0x3a),
+            Kind::Heading => fg(0x26, 0x5d, 0xd4).add_modifier(Modifier::BOLD),
+        };
+    }
     match kind {
         Kind::Keyword => fg(0xc6, 0x78, 0xdd),
         Kind::Type => fg(0xe5, 0xc0, 0x7b),
         Kind::Function => fg(0x61, 0xaf, 0xef),
         Kind::String => fg(0x98, 0xc3, 0x79),
         Kind::Number | Kind::Constant => fg(0xd1, 0x9a, 0x66),
-        Kind::Comment => fg(0x6b, 0x72, 0x80).add_modifier(Modifier::ITALIC),
+        Kind::Comment => fg(0x8b, 0x93, 0xa1).add_modifier(Modifier::ITALIC),
         Kind::Attr => fg(0x56, 0xb6, 0xc2),
         Kind::Tag => fg(0xe0, 0x6c, 0x75),
         Kind::Heading => fg(0x61, 0xaf, 0xef).add_modifier(Modifier::BOLD),
@@ -120,6 +180,7 @@ pub fn render(app: &mut App, f: &mut Frame) {
     app.hit.buttons.clear();
     app.hit.crumbs.clear();
     app.hit.toggle = Rect::default();
+    app.hit.tree_mode = Rect::default();
     app.hit.header_path = Rect::default();
     if area.height < 3 || area.width < 10 {
         return;
@@ -139,8 +200,8 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
     let status = Rect { y: area.y + area.height - 1, height: 1, ..area };
     let list = Rect { y: area.y + 1, height: area.height - 2, ..area };
     app.hit.list = list;
-    fill(buf, header, BAR);
-    fill(buf, status, BAR);
+    fill(buf, header, ink().bar);
+    fill(buf, status, ink().bar);
 
     // Breadcrumbs: each part of the path opens that folder.
     let dir = app.listing.dir.clone();
@@ -173,22 +234,22 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
     );
     let room = header.width.saturating_sub(right.width() as u16 + 2);
     if shown.width() as u16 > room {
-        put(buf, x, header.y, &ellipsize(&shown, room as usize), room, Style::new().fg(TEXT).bg(BAR));
+        put(buf, x, header.y, &ellipsize(&shown, room as usize), room, Style::new().fg(ink().text).bg(ink().bar));
     } else {
         let n = parts.len();
         for (i, (name, path)) in parts.into_iter().enumerate() {
             let last = i + 1 == n;
-            let style = if last { Style::new().fg(TEXT).bg(BAR).add_modifier(Modifier::BOLD) } else { Style::new().fg(MUTED).bg(BAR) };
+            let style = if last { Style::new().fg(ink().text).bg(ink().bar).add_modifier(Modifier::BOLD) } else { Style::new().fg(ink().muted).bg(ink().bar) };
             let w = put(buf, x, header.y, &name, room, style);
             app.hit.crumbs.push((Rect::new(x, header.y, w, 1), path));
             x += w;
             if !last && name != "/" {
-                x += put(buf, x, header.y, "/", 1, Style::new().fg(FAINT).bg(BAR));
+                x += put(buf, x, header.y, "/", 1, Style::new().fg(ink().faint).bg(ink().bar));
             }
         }
     }
     let rw = right.width() as u16;
-    put(buf, (header.x + header.width).saturating_sub(rw), header.y, &right, rw, Style::new().fg(MUTED).bg(BAR));
+    put(buf, (header.x + header.width).saturating_sub(rw), header.y, &right, rw, Style::new().fg(ink().muted).bg(ink().bar));
 
     // Rows: name, size, age.
     let sel = app.listing.selected;
@@ -212,45 +273,45 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
         }
         let y = list.y + i as u16;
         let selected = row == sel;
-        let bg = if selected { SELECTION } else { Color::Reset };
+        let bg = if selected { ink().selection } else { Color::Reset };
         fill(buf, Rect::new(list.x, y, list.width, 1), bg);
         let base = Style::new().bg(bg);
         match app.listing.entry(row) {
             None => {
-                put(buf, list.x + 2, y, "..", name_w, base.fg(MUTED));
+                put(buf, list.x + 2, y, "..", name_w, base.fg(ink().muted));
             }
             Some(e) => {
                 let changes = review_changes(app);
                 let status = changes.and_then(|c| c.status(&e.path));
                 let changed_dir = e.is_dir && changes.is_some_and(|c| c.dirs.contains(&e.path));
                 let (name, style) = if e.is_dir {
-                    (format!("{}/", e.name), base.fg(FOLDER).add_modifier(Modifier::BOLD))
+                    (format!("{}/", e.name), base.fg(ink().folder).add_modifier(Modifier::BOLD))
                 } else if let Some(status) = status {
                     (e.name.clone(), base.fg(status_color(status)))
                 } else if current.as_ref() == Some(&e.path) {
-                    (e.name.clone(), base.fg(ACCENT))
+                    (e.name.clone(), base.fg(ink().accent))
                 } else if e.name.starts_with('.') {
-                    (e.name.clone(), base.fg(MUTED))
+                    (e.name.clone(), base.fg(ink().muted))
                 } else {
-                    (e.name.clone(), base.fg(TEXT))
+                    (e.name.clone(), base.fg(ink().text))
                 };
                 let w = put(buf, list.x + 2, y, &ellipsize(&name, name_w as usize), name_w, style);
                 if let Some(status) = status {
                     put(buf, list.x + 2 + w + 1, y, status.letter(), name_w.saturating_sub(w + 1), base.fg(status_color(status)));
                 } else if changed_dir {
-                    put(buf, list.x + 2 + w + 1, y, "•", name_w.saturating_sub(w + 1), base.fg(WARN));
+                    put(buf, list.x + 2 + w + 1, y, "•", name_w.saturating_sub(w + 1), base.fg(ink().warn));
                 }
                 let size = if e.is_dir { String::new() } else { human_size(e.size) };
                 let meta = format!("{size:>8}  {:>9}", age(e.modified));
                 let mw = meta.width() as u16;
                 if mw + 2 < list.width.saturating_sub(name_w) {
-                    put(buf, list.x + list.width - mw - 1, y, &meta, mw, base.fg(MUTED));
+                    put(buf, list.x + list.width - mw - 1, y, &meta, mw, base.fg(ink().muted));
                 }
             }
         }
     }
     if app.listing.len() <= app.listing.has_parent() as usize {
-        put(buf, list.x + 2, list.y + app.listing.has_parent() as u16, "(empty folder)", list.width, Style::new().fg(MUTED));
+        put(buf, list.x + 2, list.y + app.listing.has_parent() as u16, "(empty folder)", list.width, Style::new().fg(ink().muted));
     }
 
     // Status line.
@@ -309,8 +370,8 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     doc.scroll_y = doc.scroll_y.min(lines.saturating_sub(1));
 
     let buf = f.buffer_mut();
-    fill(buf, header, BAR);
-    fill(buf, status, BAR);
+    fill(buf, header, ink().bar);
+    fill(buf, status, ink().bar);
 
     // Header: the file's path (click for its folder), and the tree toggle.
     let rel = doc.path.strip_prefix(&app.root).map(|p| p.display().to_string()).unwrap_or_else(|_| tildify(&doc.path));
@@ -319,27 +380,38 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     let vs = app.review.as_ref().and_then(|r| r.changes.as_ref()).map(|c| format!("  vs {}", c.base.name)).unwrap_or_default();
     let room = header.width.saturating_sub(tw + 4);
     let mut x = header.x + 1;
-    let pw = put(buf, x, header.y, &ellipsize(&rel, room as usize), room, Style::new().fg(TEXT).bg(BAR).add_modifier(Modifier::BOLD));
+    let pw = put(buf, x, header.y, &ellipsize(&rel, room as usize), room, Style::new().fg(ink().text).bg(ink().bar).add_modifier(Modifier::BOLD));
     app.hit.header_path = Rect::new(x, header.y, pw, 1);
     x += pw;
     if doc.buffer.dirty() {
-        x += put(buf, x, header.y, " ●", 2, Style::new().fg(ACCENT).bg(BAR));
+        x += put(buf, x, header.y, " ●", 2, Style::new().fg(ink().accent).bg(ink().bar));
     } else if doc.read_only.is_some() {
-        x += put(buf, x, header.y, " read-only", 10, Style::new().fg(MUTED).bg(BAR));
+        x += put(buf, x, header.y, " read-only", 10, Style::new().fg(ink().muted).bg(ink().bar));
     }
     // What the marks compare with, so a wrong guess shows.
     let before_toggle = (header.x + header.width).saturating_sub(tw + 1);
     let left = if show_tree { tree.x.saturating_sub(1) } else { before_toggle };
     if !vs.is_empty() && x + (vs.width() as u16) < left {
-        put(buf, x, header.y, &vs, vs.width() as u16, Style::new().fg(MUTED).bg(BAR));
+        put(buf, x, header.y, &vs, vs.width() as u16, Style::new().fg(ink().muted).bg(ink().bar));
     }
     if show_tree {
         let root = app.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-        let rw = tree.width.saturating_sub(tw + 1);
-        put(buf, tree.x, header.y, &ellipsize(&format!("{root}/"), rw as usize), rw, Style::new().fg(MUTED).bg(BAR));
+        let mut rw = tree.width.saturating_sub(tw + 1);
+        // While reviewing: which files the tree lists. Click to switch.
+        if app.review.as_ref().is_some_and(|r| r.changes.is_some()) {
+            let mode = if app.tree.only_changes { " changed " } else { " all files " };
+            let mw = mode.width() as u16;
+            if mw + 4 <= rw {
+                let mx = tree.x + rw - mw;
+                put(buf, mx, header.y, mode, mw, Style::new().fg(ink().text).bg(ink().selection));
+                app.hit.tree_mode = Rect::new(mx, header.y, mw, 1);
+                rw -= mw + 1;
+            }
+        }
+        put(buf, tree.x, header.y, &ellipsize(&format!("{root}/"), rw as usize), rw, Style::new().fg(ink().muted).bg(ink().bar));
     }
     let tx = header.x + header.width - tw;
-    put(buf, tx, header.y, toggle, tw, Style::new().fg(TEXT).bg(SELECTION));
+    put(buf, tx, header.y, toggle, tw, Style::new().fg(ink().text).bg(ink().selection));
     app.hit.toggle = Rect::new(tx, header.y, tw, 1);
 
     // Text.
@@ -356,24 +428,24 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
         let num = format!("{:>w$} ", i + 1, w = gutter as usize - 2);
         let mark = changes::mark(hunks, i, lines);
         let num_style = match mark {
-            _ if i == cursor.line => Style::new().fg(TEXT),
-            Some(Mark::Added) => Style::new().fg(GOOD),
-            Some(Mark::Modified) => Style::new().fg(WARN),
-            _ => Style::new().fg(FAINT),
+            _ if i == cursor.line => Style::new().fg(ink().text),
+            Some(Mark::Added) => Style::new().fg(ink().good),
+            Some(Mark::Modified) => Style::new().fg(ink().warn),
+            _ => Style::new().fg(ink().faint),
         };
         put(buf, text.x, y, &num, gutter, num_style);
         // The mark sits in the space after the number.
         let (bar, bar_color) = match mark {
-            Some(Mark::Added) => ("▎", GOOD),
-            Some(Mark::Modified) => ("▎", WARN),
-            Some(Mark::RemovedAbove) => ("▔", ERROR),
-            Some(Mark::RemovedBelow) => ("▁", ERROR),
-            None => ("", FAINT),
+            Some(Mark::Added) => ("▎", ink().good),
+            Some(Mark::Modified) => ("▎", ink().warn),
+            Some(Mark::RemovedAbove) => ("▔", ink().error),
+            Some(Mark::RemovedBelow) => ("▁", ink().error),
+            None => ("", ink().faint),
         };
         put(buf, text.x + gutter - 2, y, bar, 1, Style::new().fg(bar_color));
         let tint = match mark {
-            Some(Mark::Added) => Some(ADDED_BG),
-            Some(Mark::Modified) => Some(MODIFIED_BG),
+            Some(Mark::Added) => Some(ink().added_bg),
+            Some(Mark::Modified) => Some(ink().modified_bg),
             _ => None,
         };
         if let Some(bg) = tint {
@@ -398,23 +470,23 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     if read_only_empty && let Some(why) = &doc.read_only {
         let w = why.width() as u16;
         let x = text.x + text.width.saturating_sub(w) / 2;
-        put(buf, x, text.y + text.height / 3, why, text.width, Style::new().fg(MUTED));
+        put(buf, x, text.y + text.height / 3, why, text.width, Style::new().fg(ink().muted));
     }
 
     // Divider and tree.
     if show_tree {
         let dx = text.x + text.width;
         for y in body.y..body.y + body.height {
-            put(buf, dx, y, "│", 1, Style::new().fg(FAINT));
+            put(buf, dx, y, "│", 1, Style::new().fg(ink().faint));
         }
-        fill(buf, tree, PANEL);
+        fill(buf, tree, ink().panel);
         let h = tree.height as usize;
         app.tree.scroll = app.tree.scroll.min(app.tree.rows.len().saturating_sub(h));
         for row in 0..h {
             let Some(r) = app.tree.rows.get(app.tree.scroll + row) else { break };
             let y = tree.y + row as u16;
             let current = r.path == doc.path;
-            let bg = if current { SELECTION } else { PANEL };
+            let bg = if current { ink().selection } else { ink().panel };
             fill(buf, Rect::new(tree.x, y, tree.width, 1), bg);
             let marker = if !r.is_dir { "  " } else if r.expanded { "▾ " } else { "▸ " };
             let label = format!("{}{marker}{}", "  ".repeat(r.depth), r.name);
@@ -424,27 +496,30 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
             // The status letter (or a dot for a folder with changes) at the right edge.
             let flag = match status {
                 Some(s) => Some((s.letter(), status_color(s))),
-                None if changed_dir => Some(("•", WARN)),
+                None if changed_dir => Some(("•", ink().warn)),
                 None => None,
             };
             let flag_w = if flag.is_some() { 2 } else { 0 };
             let style = if r.is_dir {
-                Style::new().fg(FOLDER)
+                Style::new().fg(ink().folder)
             } else if let Some(s) = status {
                 let st = Style::new().fg(status_color(s));
                 if current { st.add_modifier(Modifier::BOLD) } else { st }
             } else if current {
-                Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
+                Style::new().fg(ink().text).add_modifier(Modifier::BOLD)
             } else if r.name.starts_with('.') {
-                Style::new().fg(MUTED)
+                Style::new().fg(ink().muted)
             } else {
-                Style::new().fg(TEXT)
+                Style::new().fg(ink().text)
             };
             let room = tree.width.saturating_sub(1 + flag_w);
             put(buf, tree.x + 1, y, &ellipsize(&label, room as usize), room, style.bg(bg));
             if let Some((letter, color)) = flag {
                 put(buf, tree.x + tree.width - 2, y, letter, 1, Style::new().fg(color).bg(bg));
             }
+        }
+        if app.tree.only_changes && app.tree.rows.is_empty() {
+            put(buf, tree.x + 1, tree.y, "No changed files here", tree.width.saturating_sub(1), Style::new().fg(ink().muted).bg(ink().panel));
         }
     }
 
@@ -461,7 +536,11 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
         Some(p) => format!("{p}   {pos}"),
         None => pos,
     };
-    let next = if app.review.is_some() { "  ⌘J next change" } else { "" };
+    let next = match (&app.review, &app.vim) {
+        (None, _) => "",
+        (Some(_), None) => "  ⌘J next change  ⌃L changed/all",
+        (Some(_), Some(_)) => "  ⌘J next change  ⌘L changed/all",
+    };
     let hints = match app.vim.as_ref() {
         None => format!(" ⌃S save  ⌃F find  ⌃Z undo{next}  ⌃B files  ⌃W close  ⌃Q quit"),
         Some(v) => match v.mode {
@@ -477,8 +556,8 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
     let buf = f.buffer_mut();
     // Vim's : line.
     if let Some(line) = app.vim.as_ref().and_then(|v| v.cmdline.clone()).filter(|_| app.prompt.is_none()) {
-        let x = status.x + put(buf, status.x, status.y, ":", status.width, Style::new().fg(TEXT).bg(BAR));
-        let w = put(buf, x, status.y, &line, status.width.saturating_sub(x - status.x), Style::new().fg(TEXT).bg(BAR));
+        let x = status.x + put(buf, status.x, status.y, ":", status.width, Style::new().fg(ink().text).bg(ink().bar));
+        let w = put(buf, x, status.y, &line, status.width.saturating_sub(x - status.x), Style::new().fg(ink().text).bg(ink().bar));
         right_text(buf, status, &pos);
         f.set_cursor_position(Position::new(x + w, status.y));
         return;
@@ -491,12 +570,12 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
             (true, false) => " ?",
         };
         let mut x = status.x;
-        x += put(buf, x, status.y, label, status.width, Style::new().fg(MUTED).bg(BAR));
-        let qw = put(buf, x, status.y, &q, status.width.saturating_sub(x), Style::new().fg(TEXT).bg(BAR));
+        x += put(buf, x, status.y, label, status.width, Style::new().fg(ink().muted).bg(ink().bar));
+        let qw = put(buf, x, status.y, &q, status.width.saturating_sub(x), Style::new().fg(ink().text).bg(ink().bar));
         let cursor_at = Position::new(x + qw, status.y);
         x += qw + 3;
         let keys = if vim { "↵ go  esc cancel" } else { "↵ next  ⇧↵ previous  esc done" };
-        put(buf, x, status.y, keys, status.width.saturating_sub(x), Style::new().fg(FAINT).bg(BAR));
+        put(buf, x, status.y, keys, status.width.saturating_sub(x), Style::new().fg(ink().faint).bg(ink().bar));
         right_text(buf, status, &pos);
         f.set_cursor_position(cursor_at);
         return;
@@ -506,7 +585,7 @@ fn editor(app: &mut App, f: &mut Frame, area: Rect) {
             " Changed on disk. ⌃R reloads it and drops your edits; ⌃S overwrites it.",
             " Changed on disk. :e! reloads it and drops your edits; :w overwrites it.",
         );
-        put(buf, status.x, status.y, warn, status.width, Style::new().fg(WARN).bg(BAR));
+        put(buf, status.x, status.y, warn, status.width, Style::new().fg(ink().warn).bg(ink().bar));
         right_text(buf, status, &pos);
     } else {
         status_line(app, buf, status, &hints, &pos);
@@ -526,7 +605,7 @@ fn fresh_message(app: &App) -> bool {
 fn right_text(buf: &mut Cells, status: Rect, text: &str) {
     let w = text.width() as u16;
     if w < status.width {
-        put(buf, status.x + status.width - w, status.y, text, w, Style::new().fg(MUTED).bg(BAR));
+        put(buf, status.x + status.width - w, status.y, text, w, Style::new().fg(ink().muted).bg(ink().bar));
     }
 }
 
@@ -535,12 +614,12 @@ fn status_line(app: &mut App, buf: &mut Cells, status: Rect, hints: &str, right:
     if let Some(_after) = &app.prompt {
         let name = app.doc.as_ref().map(|d| d.name()).unwrap_or_default();
         let mut x = status.x;
-        x += put(buf, x, status.y, &format!(" Save changes to {name}?  "), status.width, Style::new().fg(WARN).bg(BAR));
+        x += put(buf, x, status.y, &format!(" Save changes to {name}?  "), status.width, Style::new().fg(ink().warn).bg(ink().bar));
         for (label, b) in [(" Save (s) ", Button::Save), (" Don't save (d) ", Button::Discard), (" Cancel (esc) ", Button::Cancel)] {
             let style = if b == Button::Save {
-                Style::new().fg(Color::Rgb(0x14, 0x16, 0x1b)).bg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::new().fg(ink().on_accent).bg(ink().accent).add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(TEXT).bg(SELECTION)
+                Style::new().fg(ink().text).bg(ink().selection)
             };
             let w = put(buf, x, status.y, label, status.width.saturating_sub(x - status.x), style);
             app.hit.buttons.push((Rect::new(x, status.y, w, 1), b));
@@ -551,14 +630,14 @@ fn status_line(app: &mut App, buf: &mut Cells, status: Rect, hints: &str, right:
     if fresh_message(app) {
         let (text, _, tone) = app.message.as_ref().unwrap();
         let color = match tone {
-            Tone::Info => GOOD,
-            Tone::Warn => WARN,
-            Tone::Error => ERROR,
+            Tone::Info => ink().good,
+            Tone::Warn => ink().warn,
+            Tone::Error => ink().error,
         };
-        put(buf, status.x, status.y, &format!(" {text}"), status.width, Style::new().fg(color).bg(BAR));
+        put(buf, status.x, status.y, &format!(" {text}"), status.width, Style::new().fg(color).bg(ink().bar));
     } else {
         let room = status.width.saturating_sub(right.width() as u16 + 1);
-        put(buf, status.x, status.y, hints, room, Style::new().fg(MUTED).bg(BAR));
+        put(buf, status.x, status.y, hints, room, Style::new().fg(ink().muted).bg(ink().bar));
     }
     right_text(buf, status, right);
 }
@@ -626,18 +705,18 @@ fn draw_line(
         if start + w > scroll_x + width {
             break;
         }
-        let mut style = kinds[i].map(kind_style).unwrap_or(Style::new().fg(TEXT));
+        let mut style = kinds[i].map(kind_style).unwrap_or(Style::new().fg(ink().text));
         if matches.iter().any(|&(s, e)| i >= s && i < e) {
-            style = style.bg(MATCH);
+            style = style.bg(ink().search_match);
         }
         if sel.is_some_and(|(s, e)| i >= s && i < e) {
-            style = style.bg(SELECTION);
+            style = style.bg(ink().selection);
         }
         let x = area.x + (start - scroll_x) as u16;
         let symbol: String = match c {
             '\t' => " ".repeat(w),
             c if c.is_control() => {
-                style = style.fg(FAINT);
+                style = style.fg(ink().faint);
                 "·".into()
             }
             c => c.to_string(),
@@ -647,7 +726,7 @@ fn draw_line(
     // A selected line break shows as one selected cell past the end.
     if newline_selected && at >= scroll_x && at < scroll_x + width {
         let x = area.x + (at - scroll_x) as u16;
-        buf.set_stringn(x, area.y, " ", 1, Style::new().bg(SELECTION));
+        buf.set_stringn(x, area.y, " ", 1, Style::new().bg(ink().selection));
     }
 }
 
@@ -669,5 +748,60 @@ mod tests {
         assert_eq!(line_range(1, s, e, 5), Some((2, 5)));
         assert_eq!(line_range(2, s, e, 4), Some((0, 4)));
         assert_eq!(line_range(3, s, e, 4), Some((0, 1)));
+    }
+
+    /// WCAG AA (4.5:1) for the editor's text in both palettes, on every
+    /// background it's drawn on. `faint` (separators, line numbers) is left
+    /// out on purpose.
+    #[test]
+    fn ink_meets_aa_contrast() {
+        use eframe::egui::Color32;
+        let c = |color: Color| match color {
+            Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+            _ => unreachable!(),
+        };
+        let mut failures = Vec::new();
+        for (name, ink, light) in [("dark", &DARK, false), ("light", &LIGHT, true)] {
+            let terminal = crate::theme::rgb(crate::theme::terminal_bg(light));
+            let backgrounds = [
+                ("terminal", terminal),
+                ("bar", c(ink.bar)),
+                ("panel", c(ink.panel)),
+                ("selection", c(ink.selection)),
+                ("added", c(ink.added_bg)),
+                ("modified", c(ink.modified_bg)),
+                ("match", c(ink.search_match)),
+            ];
+            let text = [
+                ("text", ink.text),
+                ("muted", ink.muted),
+                ("accent", ink.accent),
+                ("folder", ink.folder),
+                ("warn", ink.warn),
+                ("error", ink.error),
+                ("good", ink.good),
+            ];
+            for (i, (b, bg)) in backgrounds.into_iter().enumerate() {
+                // Colored text keeps its color on a selection or a search
+                // match, but those are only held to the plain text colors:
+                // passing with all of them would need a selection too faint
+                // to see.
+                let highlight = i >= 3 && i != 4 && i != 5;
+                for (t, fg) in text {
+                    if highlight && t != "text" && t != "muted" {
+                        continue;
+                    }
+                    let r = crate::theme::contrast(c(fg), bg);
+                    if r < 4.5 {
+                        failures.push(format!("{name}: {t} on {b} is {r:.2}:1"));
+                    }
+                }
+            }
+            let r = crate::theme::contrast(c(ink.on_accent), c(ink.accent));
+            if r < 4.5 {
+                failures.push(format!("{name}: on_accent is {r:.2}:1"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

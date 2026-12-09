@@ -107,7 +107,7 @@ pub fn paint(frame: &Frame, term: &Term<Listener>) {
     let selection = content.selection;
     let cursor = content.cursor;
     let default_bg = resolve(Color::Named(NamedColor::Background), colors);
-    let cursor_color = theme::rgb(theme::CURSOR);
+    let cursor_color = theme::rgb(theme::cursor());
     let block_cursor = frame.focused && cursor.shape == CursorShape::Block;
 
     // Backgrounds are merged into runs and emitted when a run ends, which can
@@ -169,7 +169,7 @@ pub fn paint(frame: &Frame, term: &Term<Listener>) {
             fg = bg;
         }
         if selection.is_some_and(|s| s.contains(Point::new(point.line, point.column))) {
-            bg = theme::SELECTION;
+            bg = theme::selection();
         }
         if block_cursor && point == cursor.point {
             bg = cursor_color;

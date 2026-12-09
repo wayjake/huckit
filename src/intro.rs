@@ -84,7 +84,7 @@ const CARDS: [Card; STEPS - 1] = [
             key("⌘T", "A new shell in this folder."),
             key("⌘N", "A new shell in another folder. Recent ones come first, or type to search."),
             key("⌘1–9", "Jump to a folder. Tabs group under the project they're in."),
-            key("⌃Tab", "Next folder. ⌘⇧] and ⌘⇧[ move between tabs in one folder."),
+            key("⌃Tab", "Next Claude session. ⌃⌥Tab is the next folder, and ⌘⇧] ⌘⇧[ move between tabs in one."),
             plain("cd into another project and the tab moves with you in the sidebar."),
         ],
     },
@@ -113,8 +113,11 @@ pub fn show(ctx: &egui::Context, step: usize, keymap: Keymap) -> Option<Choice> 
         .order(Order::Foreground)
         .anchor(Align2::LEFT_TOP, Vec2::ZERO)
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);
+            ui.painter().rect_filled(rect, 0.0, theme::backdrop());
+            // Tab and clicks stay in the dialog: what's behind it can't take
+            // focus.
+            ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
         });
 
     egui::Area::new(egui::Id::unique("intro-card"))
@@ -123,8 +126,8 @@ pub fn show(ctx: &egui::Context, step: usize, keymap: Keymap) -> Option<Choice> 
         .show(ctx, |ui| {
             ui.set_max_width(460.0);
             egui::Frame::new()
-                .fill(theme::SIDEBAR_BG)
-                .stroke(Stroke::new(1.0, theme::SIDEBAR_ACTIVE))
+                .fill(theme::sidebar_bg())
+                .stroke(Stroke::new(1.0, theme::sidebar_active()))
                 .corner_radius(12)
                 .inner_margin(Margin::same(24))
                 .show(ui, |ui| {
@@ -140,14 +143,14 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
     let card = &CARDS[step.min(CARDS.len() - 1)];
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(card.title).font(FontId::proportional(20.0)).strong().color(theme::TEXT));
+        ui.label(RichText::new(card.title).font(FontId::proportional(20.0)).strong().color(theme::text()));
         if step == 0 && !stage().is_empty() {
             egui::Frame::new()
-                .fill(theme::CLAUDE)
+                .fill(theme::claude())
                 .corner_radius(4)
                 .inner_margin(Margin::symmetric(6, 1))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(stage().to_uppercase()).small().strong().color(theme::SIDEBAR_BG));
+                    ui.label(RichText::new(stage().to_uppercase()).small().strong().color(theme::sidebar_bg()));
                 });
         }
     });
@@ -159,15 +162,15 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
             if !line.key.is_empty() {
                 ui.allocate_ui(Vec2::new(64.0, 20.0), |ui| {
                     egui::Frame::new()
-                        .fill(theme::SIDEBAR_ACTIVE)
+                        .fill(theme::sidebar_active())
                         .corner_radius(4)
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(line.key).monospace().size(13.0).color(theme::TEXT));
+                            ui.label(RichText::new(line.key).monospace().size(13.0).color(theme::text()));
                         });
                 });
             }
-            let text = RichText::new(line.text).size(14.0).color(if line.key.is_empty() { theme::MUTED } else { theme::TEXT });
+            let text = RichText::new(line.text).size(14.0).color(if line.key.is_empty() { theme::muted() } else { theme::text() });
             ui.add(egui::Label::new(text).wrap());
         });
         ui.add_space(8.0);
@@ -176,7 +179,7 @@ fn card(ui: &mut egui::Ui, step: usize) -> Option<Choice> {
     if card.notice {
         stage_notice(ui);
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("Version {VERSION}. Bug reports and ideas: {FEEDBACK}")).small().color(theme::MUTED));
+        ui.label(RichText::new(format!("Version {VERSION}. Bug reports and ideas: {FEEDBACK}")).small().color(theme::muted()));
     }
 
     ui.add_space(18.0);
@@ -191,7 +194,7 @@ fn buttons(ui: &mut egui::Ui, step: usize, hint: &str) -> Option<Choice> {
     let mut choice = None;
     let last = step + 1 == STEPS;
     ui.horizontal(|ui| {
-        if !last && ui.add(egui::Button::new(RichText::new("Skip").color(theme::MUTED)).frame(false)).clicked() {
+        if !last && ui.add(egui::Button::new(RichText::new("Skip").color(theme::muted())).frame(false)).clicked() {
             choice = Some(Choice::Close);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -208,7 +211,7 @@ fn buttons(ui: &mut egui::Ui, step: usize, hint: &str) -> Option<Choice> {
     ui.horizontal(|ui| {
         dots(ui, step);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(hint).small().color(theme::MUTED));
+            ui.label(RichText::new(hint).small().color(theme::muted()));
         });
     });
     choice
@@ -217,13 +220,13 @@ fn buttons(ui: &mut egui::Ui, step: usize, hint: &str) -> Option<Choice> {
 /// The last card: which keys the editor uses.
 fn keymap_card(ui: &mut egui::Ui, keymap: Keymap) -> Option<Choice> {
     let mut choice = None;
-    ui.label(RichText::new("Pick your editor keys").font(FontId::proportional(20.0)).strong().color(theme::TEXT));
+    ui.label(RichText::new("Pick your editor keys").font(FontId::proportional(20.0)).strong().color(theme::text()));
     ui.add_space(8.0);
     ui.add(
         egui::Label::new(
             RichText::new("⌘O opens a text editor in a new tab, for checking Claude's work. Which keys should it use?")
                 .size(14.0)
-                .color(theme::TEXT),
+                .color(theme::text()),
         )
         .wrap(),
     );
@@ -234,7 +237,7 @@ fn keymap_card(ui: &mut egui::Ui, keymap: Keymap) -> Option<Choice> {
         }
         ui.add_space(8.0);
     }
-    ui.label(RichText::new("You can change this any time in Preferences (⌘,).").small().color(theme::MUTED));
+    ui.label(RichText::new("You can change this any time in Preferences (⌘,).").small().color(theme::muted()));
     ui.add_space(18.0);
     if let Some(c) = buttons(ui, KEYMAP_STEP, "↑ ↓ to pick · Enter to start") {
         choice = Some(c);
@@ -259,53 +262,67 @@ pub fn keymap_blurb(keymap: Keymap) -> (&'static str, &'static [(&'static str, &
 /// One keymap as a card to click. Shared with Preferences.
 pub fn keymap_option(ui: &mut egui::Ui, keymap: Keymap, selected: bool) -> egui::Response {
     let (blurb, keys) = keymap_blurb(keymap);
-    let stroke = if selected { Stroke::new(1.5, theme::CLAUDE) } else { Stroke::new(1.0, theme::SIDEBAR_ACTIVE) };
+    let stroke = if selected { Stroke::new(1.5, theme::claude()) } else { Stroke::new(1.0, theme::border()) };
     let inner = egui::Frame::new()
         .stroke(stroke)
-        .fill(if selected { theme::SIDEBAR_HOVER } else { Color32::TRANSPARENT })
+        .fill(if selected { theme::sidebar_hover() } else { Color32::TRANSPARENT })
         .corner_radius(8)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 radio(ui, selected);
-                ui.label(RichText::new(keymap.label()).size(15.0).strong().color(theme::TEXT));
+                ui.label(RichText::new(keymap.label()).size(15.0).strong().color(theme::text()));
             });
             ui.add_space(2.0);
-            ui.add(egui::Label::new(RichText::new(blurb).size(13.0).color(theme::MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(blurb).size(13.0).color(theme::muted())).wrap());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (key, what) in keys {
                     keycap(ui, key);
-                    ui.label(RichText::new(*what).size(12.5).color(theme::MUTED));
+                    ui.label(RichText::new(*what).size(12.5).color(theme::muted()));
                     ui.add_space(6.0);
                 }
             });
         });
-    ui.interact(inner.response.rect, ui.scope_id().with(("keymap", keymap.label())), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = ui
+        .interact(inner.response.rect, ui.scope_id().with(("keymap", keymap.label())), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // VoiceOver reads the card as a radio button with its name and blurb.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, format!("{}. {blurb}", keymap.label()))
+    });
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            inner.response.rect.expand(3.0),
+            10,
+            Stroke::new(2.0, theme::text()),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
 }
 
 fn radio(ui: &mut egui::Ui, on: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let c = rect.center();
-    ui.painter().circle_stroke(c, 6.0, Stroke::new(1.5, if on { theme::CLAUDE } else { theme::MUTED }));
+    ui.painter().circle_stroke(c, 6.0, Stroke::new(1.5, if on { theme::claude() } else { theme::muted() }));
     if on {
-        ui.painter().circle_filled(c, 3.0, theme::CLAUDE);
+        ui.painter().circle_filled(c, 3.0, theme::claude());
     }
 }
 
 /// A key drawn as a keycap.
 pub fn keycap(ui: &mut egui::Ui, key: &str) {
     egui::Frame::new()
-        .fill(theme::SIDEBAR_ACTIVE)
+        .fill(theme::sidebar_active())
         .corner_radius(4)
         .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
             // Monospace keeps letters like `f t F T` apart; Menlo draws ⌘ and
             // ⇧ too small, so keys with those use the proportional font.
-            let text = RichText::new(key).size(12.5).color(theme::TEXT);
+            let text = RichText::new(key).size(12.5).color(theme::text());
             ui.label(if key.is_ascii() { text.monospace() } else { text });
         });
 }
@@ -313,7 +330,7 @@ pub fn keycap(ui: &mut egui::Ui, key: &str) {
 /// A notice that this is a beta: what to expect, and where to report it.
 fn stage_notice(ui: &mut egui::Ui) {
     egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme::CLAUDE))
+        .stroke(Stroke::new(1.0, theme::claude()))
         .corner_radius(8)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -323,7 +340,7 @@ fn stage_notice(ui: &mut egui::Ui) {
                      Use it, and tell us what goes wrong.",
                 )
                 .size(13.5)
-                .color(theme::TEXT),
+                .color(theme::text()),
             );
         });
     ui.add_space(8.0);
@@ -332,7 +349,7 @@ fn stage_notice(ui: &mut egui::Ui) {
 fn dots(ui: &mut egui::Ui, step: usize) {
     ui.spacing_mut().item_spacing.x = 6.0;
     for i in 0..STEPS {
-        let color = if i == step { theme::CLAUDE } else { theme::SIDEBAR_ACTIVE };
+        let color = if i == step { theme::claude() } else { theme::sidebar_active() };
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 3.5, color);
     }

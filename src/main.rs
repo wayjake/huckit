@@ -1,4 +1,5 @@
 mod app;
+mod capslock;
 mod changelog;
 mod claude;
 mod dialog;

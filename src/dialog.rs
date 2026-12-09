@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align2, Color32, EventFilter, FontId, Key, Margin, Modifiers, Order, RichText, Sense, Stroke, Vec2,
+    self, Align2, EventFilter, FontId, Key, Margin, Modifiers, Order, RichText, Sense, Stroke, Vec2,
 };
 
 use crate::picker::Picker;
@@ -54,8 +54,13 @@ pub fn modal<R>(ctx: &egui::Context, width: f32, add: impl FnOnce(&mut egui::Ui)
         .order(Order::Foreground)
         .anchor(Align2::LEFT_TOP, Vec2::ZERO)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            // Clicks close the dialog, but Tab skips it: Sense::click() would
+            // also make it focusable.
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::CLICK);
+            ui.painter().rect_filled(rect, 0.0, theme::backdrop());
+            // Tab and clicks stay in the dialog: what's behind it can't take
+            // focus.
+            ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             resp.clicked()
         })
         .inner;
@@ -65,8 +70,8 @@ pub fn modal<R>(ctx: &egui::Context, width: f32, add: impl FnOnce(&mut egui::Ui)
         .show(ctx, |ui| {
             ui.set_width(width.min(screen.width() - 40.0));
             egui::Frame::new()
-                .fill(theme::SIDEBAR_BG)
-                .stroke(Stroke::new(1.0, theme::SIDEBAR_ACTIVE))
+                .fill(theme::sidebar_bg())
+                .stroke(Stroke::new(1.0, theme::sidebar_active()))
                 .corner_radius(12)
                 .inner_margin(Margin::same(16))
                 .show(ui, add)
@@ -80,12 +85,12 @@ pub fn modal<R>(ctx: &egui::Context, width: f32, add: impl FnOnce(&mut egui::Ui)
 /// as the dialog is open.
 fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, cursor_to_end: bool) {
     let mut output = egui::TextEdit::singleline(text)
-        .hint_text(RichText::new(hint).color(theme::MUTED))
+        .hint_text(RichText::new(hint).color(theme::muted()))
         .font(FontId::proportional(15.0))
-        .text_color(theme::TEXT)
+        .text_color(theme::text())
         .desired_width(f32::INFINITY)
         .margin(Margin::symmetric(10, 8))
-        .background_color(theme::rgb(theme::BG))
+        .background_color(theme::rgb(theme::bg()))
         .event_filter(KEEP_FOCUS)
         .show(ui);
     output.response.request_focus();
@@ -97,18 +102,18 @@ fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, cursor_to_end: bool) 
 }
 
 fn heading(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).size(13.0).strong().color(theme::TEXT));
+    ui.label(RichText::new(title).size(13.0).strong().color(theme::text()));
     ui.add_space(8.0);
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add_space(10.0);
-    ui.label(RichText::new(text).small().color(theme::MUTED));
+    ui.label(RichText::new(text).small().color(theme::muted()));
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(title).small().strong().color(theme::MUTED));
+    ui.label(RichText::new(title).small().strong().color(theme::muted()));
     ui.add_space(2.0);
 }
 
@@ -152,7 +157,7 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
                              type a path like Desktop/ to look anywhere"
                         .into(),
                 };
-                ui.label(RichText::new(text).color(theme::MUTED));
+                ui.label(RichText::new(text).color(theme::muted()));
             }
             for (i, entry) in picker.entries.iter().enumerate() {
                 if !filtering && i == 0 && entry.recent {
@@ -187,15 +192,15 @@ fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 5.0, theme::SIDEBAR_ACTIVE);
+        painter.rect_filled(rect, 5.0, theme::sidebar_active());
     } else if resp.hovered() {
-        painter.rect_filled(rect, 5.0, theme::SIDEBAR_HOVER);
+        painter.rect_filled(rect, 5.0, theme::sidebar_hover());
     }
     let (parent, name) = match shown.rsplit_once('/') {
         Some((parent, name)) if !name.is_empty() => (format!("{parent}/"), name.to_string()),
         _ => (String::new(), shown.to_string()),
     };
-    let name_color = if selected { theme::TEXT } else { Color32::from_gray(0xb8) };
+    let name_color = if selected { theme::text() } else { theme::soft() };
     let name_galley = painter.layout_no_wrap(name, FontId::proportional(13.5), name_color);
     let y = rect.center().y;
     let x = rect.left() + 10.0;
@@ -203,27 +208,27 @@ fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui
     // The selected row says how to look inside it, since that's easy to miss.
     let mut right = rect.right() - 10.0;
     if selected {
-        let cap = painter.layout_no_wrap("Tab ›".into(), FontId::proportional(11.0), theme::TEXT);
+        let cap = painter.layout_no_wrap("Tab ›".into(), FontId::proportional(11.0), theme::text());
         let cap_rect = egui::Rect::from_min_size(
             egui::pos2(right - cap.size().x - 10.0, y - cap.size().y / 2.0 - 2.0),
             cap.size() + Vec2::new(10.0, 4.0),
         );
-        painter.rect_stroke(cap_rect, 4.0, Stroke::new(1.0, theme::MUTED), egui::StrokeKind::Inside);
-        painter.galley(cap_rect.min + Vec2::new(5.0, 2.0), cap, theme::TEXT);
+        painter.rect_stroke(cap_rect, 4.0, Stroke::new(1.0, theme::muted()), egui::StrokeKind::Inside);
+        painter.galley(cap_rect.min + Vec2::new(5.0, 2.0), cap, theme::text());
         right = cap_rect.left() - 8.0;
     }
     if recent_tag {
-        painter.text(egui::pos2(right, y), Align2::RIGHT_CENTER, "recent", FontId::proportional(11.0), theme::MUTED);
+        painter.text(egui::pos2(right, y), Align2::RIGHT_CENTER, "recent", FontId::proportional(11.0), theme::muted());
         right -= 50.0;
     }
     let mut job = egui::text::LayoutJob::single_section(
         parent,
-        egui::TextFormat::simple(FontId::proportional(12.0), theme::MUTED),
+        egui::TextFormat::simple(FontId::proportional(12.0), theme::muted()),
     );
     let left = x + name_galley.size().x + 10.0;
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
     let galley = painter.layout_job(job);
-    painter.galley(egui::pos2(left, y - galley.size().y / 2.0), galley, theme::MUTED);
+    painter.galley(egui::pos2(left, y - galley.size().y / 2.0), galley, theme::muted());
     resp
 }
 
@@ -240,14 +245,14 @@ pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, act
         heading(ui, title);
         field(ui, text, placeholder, false);
         ui.add_space(6.0);
-        ui.label(RichText::new(note).size(12.0).color(theme::MUTED));
+        ui.label(RichText::new(note).size(12.0).color(theme::muted()));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::SIDEBAR_BG)).fill(theme::CLAUDE)).clicked();
+                let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::sidebar_bg())).fill(theme::claude())).clicked();
                 let cancel = ui.button("Cancel").clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("⏎ {}   Esc cancel", action.to_lowercase())).small().color(theme::MUTED));
+                    ui.label(RichText::new(format!("⏎ {}   Esc cancel", action.to_lowercase())).small().color(theme::muted()));
                 });
                 (ok, cancel)
             })
@@ -286,20 +291,20 @@ pub fn confirm(
     let ((ok, cancel), outside) = modal(ctx, WIDTH, |ui| {
         heading(ui, title);
         for line in lines {
-            ui.label(RichText::new(line).size(13.0).color(theme::TEXT));
+            ui.label(RichText::new(line).size(13.0).color(theme::text()));
         }
         if let Some(check) = check {
             ui.add_space(8.0);
-            ui.checkbox(checked, RichText::new(check).size(13.0).color(theme::TEXT));
+            ui.checkbox(checked, RichText::new(check).size(13.0).color(theme::text()));
         }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::SIDEBAR_BG)).fill(theme::NEEDS_INPUT)).clicked();
+                let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::sidebar_bg())).fill(theme::needs_input())).clicked();
                 let cancel = ui.button("Cancel").clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let keys = if click_only { "Esc cancel".to_string() } else { format!("⏎ {}   Esc cancel", action.to_lowercase()) };
-                    ui.label(RichText::new(keys).small().color(theme::MUTED));
+                    ui.label(RichText::new(keys).small().color(theme::muted()));
                 });
                 (ok, cancel)
             })

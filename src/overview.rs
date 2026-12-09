@@ -15,16 +15,25 @@ use eframe::egui::{
 
 use crate::theme;
 
-/// How long without a key, click or pointer move before it opens by itself.
-pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How many minutes without a key, click or pointer move before it opens by
+/// itself, unless Preferences says otherwise.
+pub const IDLE_MINUTES: u32 = 10;
 
-/// `IDLE_AFTER`, or `HUCKIT_IDLE_SECS` seconds, for testing.
-pub fn idle_after() -> Duration {
+/// The waits Preferences offers, in minutes.
+pub const IDLE_CHOICES: [u32; 7] = [1, 2, 5, 10, 15, 30, 60];
+
+/// `minutes`, or `HUCKIT_IDLE_SECS` seconds, for testing.
+pub fn idle_after(minutes: u32) -> Duration {
     std::env::var("HUCKIT_IDLE_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .map(Duration::from_secs)
-        .unwrap_or(IDLE_AFTER)
+        .unwrap_or(Duration::from_secs(minutes.max(1) as u64 * 60))
+}
+
+/// "1 minute", "10 minutes".
+pub fn minutes_label(minutes: u32) -> String {
+    if minutes == 1 { "1 minute".into() } else { format!("{minutes} minutes") }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,12 +59,12 @@ impl State {
 
     fn color(self) -> Color32 {
         match self {
-            State::Working => theme::BUSY,
-            State::Background => theme::BUSY.gamma_multiply(0.55),
-            State::NeedsInput => theme::NEEDS_INPUT,
-            State::Done => theme::DONE,
-            State::Idle => theme::CLAUDE,
-            State::Ended => theme::MUTED,
+            State::Working => theme::busy(),
+            State::Background => theme::busy().gamma_multiply(0.55),
+            State::NeedsInput => theme::needs_input(),
+            State::Done => theme::done(),
+            State::Idle => theme::claude(),
+            State::Ended => theme::muted(),
         }
     }
 
@@ -256,8 +265,11 @@ pub fn show(ctx: &egui::Context, view: &mut View, board: &Board) -> Outcome {
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (full, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(full, 0.0, theme::rgb(theme::BG));
+            // Not focusable (Sense::click() would be), and nothing behind
+            // the overview can take focus either.
+            let (full, backdrop) = ui.allocate_exact_size(screen.size(), Sense::CLICK);
+            ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+            ui.painter().rect_filled(full, 0.0, theme::rgb(theme::bg()));
             if backdrop.clicked() {
                 outcome = Outcome::Close;
             }
@@ -299,7 +311,7 @@ pub fn show(ctx: &egui::Context, view: &mut View, board: &Board) -> Outcome {
                 Align2::CENTER_CENTER,
                 "click a session to go to it  ·  ↑ ↓ and Enter  ·  any other key closes  ·  ⌘B any time",
                 FontId::proportional(11.5),
-                theme::MUTED,
+                theme::muted(),
             );
         });
     if matches!(outcome, Outcome::Open) && board.items.iter().any(|i| i.state.working()) {
@@ -316,7 +328,7 @@ fn header(painter: &egui::Painter, column: Rect, top: f32, compact: bool, shown_
             Align2::CENTER_CENTER,
             "H U C K I T",
             FontId::monospace(20.0),
-            theme::CLAUDE,
+            theme::claude(),
         );
         return top + 30.0;
     }
@@ -335,10 +347,10 @@ fn header(painter: &egui::Painter, column: Rect, top: f32, compact: bool, shown_
                 continue;
             }
             let t = c as f32 / (cols - 1) as f32;
-            let mut color = lerp(theme::CLAUDE, theme::BUSY, t);
+            let mut color = lerp(theme::claude(), theme::busy(), t);
             let d = ((c as f64 + r as f64 * 0.6) - band).abs();
             if d < 5.0 {
-                color = lerp(color, Color32::WHITE, ((1.0 - d / 5.0) * 0.8) as f32);
+                color = lerp(color, theme::strong(), ((1.0 - d / 5.0) * 0.8) as f32);
             }
             let cell_rect = Rect::from_min_size(Pos2::new(left + c as f32 * cell.x, top + r as f32 * cell.y), cell);
             if ch == '█' {
@@ -394,7 +406,7 @@ fn summary(painter: &egui::Painter, column: Rect, top: f32, board: &Board, away:
         Align2::CENTER_CENTER,
         parts.join("   ·   "),
         FontId::proportional(13.0),
-        theme::MUTED,
+        theme::muted(),
     );
     top + 24.0
 }
@@ -460,19 +472,19 @@ fn tiles(ui: &mut egui::Ui, board: &Board, rows: &mut Rows) {
     ui.allocate_rect(Rect::from_min_max(area.min, Pos2::new(area.right(), bottom)), Sense::hover());
 
     // In the keyboard's order: what needs you, what's going, then the rest.
-    let inner = tile(ui, rects[0], "Waiting on you", theme::NEEDS_INPUT, "longest first", waiting.len());
+    let inner = tile(ui, rects[0], "Waiting on you", theme::needs_input(), "longest first", waiting.len());
     list(ui, inner, &waiting, rows, "waiting", "Nothing's waiting on you.", |item, wall| {
         since(item.waiting_since, wall)
     });
-    let inner = tile(ui, rects[2], "Working now", theme::BUSY, "", working.len());
+    let inner = tile(ui, rects[2], "Working now", theme::busy(), "", working.len());
     list(ui, inner, &working, rows, "working", "Nothing running.", |item, _| item.detail.clone());
-    let inner = tile(ui, rects[4], "Recent sessions", theme::CLAUDE, "latest first", recent.len());
+    let inner = tile(ui, rects[4], "Recent sessions", theme::claude(), "latest first", recent.len());
     list(ui, inner, &recent, rows, "recent", "No Claude sessions yet. ⌘E starts one.", |item, wall| {
         since(item.active_at, wall)
     });
-    let inner = tile(ui, rects[3], "Projects", theme::TEXT, "", board.folders.len());
+    let inner = tile(ui, rects[3], "Projects", theme::text(), "", board.folders.len());
     projects(ui, inner, &board.folders, rows);
-    let inner = tile(ui, rects[1], "At a glance", theme::DONE, "", 0);
+    let inner = tile(ui, rects[1], "At a glance", theme::done(), "", 0);
     glance(ui, inner, board);
 }
 
@@ -481,7 +493,7 @@ fn tile(ui: &mut egui::Ui, rect: Rect, title: &str, accent: Color32, note: &str,
     // Takes clicks on the tile, so they don't close the overview.
     ui.interact(rect, ui.scope_id().with(("tile", title)), Sense::click());
     let painter = ui.painter();
-    painter.rect(rect, 12.0, theme::SIDEBAR_BG, Stroke::new(1.0, theme::SIDEBAR_ACTIVE), StrokeKind::Inside);
+    painter.rect(rect, 12.0, theme::sidebar_bg(), Stroke::new(1.0, theme::sidebar_active()), StrokeKind::Inside);
     let y = rect.top() + 20.0;
     painter.circle_filled(Pos2::new(rect.left() + 19.0, y), 3.5, accent);
     let title_rect = painter.text(
@@ -489,7 +501,7 @@ fn tile(ui: &mut egui::Ui, rect: Rect, title: &str, accent: Color32, note: &str,
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(13.5),
-        theme::TEXT,
+        theme::text(),
     );
     if count > 0 {
         painter.text(
@@ -501,7 +513,7 @@ fn tile(ui: &mut egui::Ui, rect: Rect, title: &str, accent: Color32, note: &str,
         );
     }
     if !note.is_empty() {
-        painter.text(Pos2::new(rect.right() - 16.0, y), Align2::RIGHT_CENTER, note, FontId::proportional(11.0), theme::MUTED);
+        painter.text(Pos2::new(rect.right() - 16.0, y), Align2::RIGHT_CENTER, note, FontId::proportional(11.0), theme::muted());
     }
     Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.top() + 38.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 8.0))
 }
@@ -518,7 +530,7 @@ fn list(
     right: impl Fn(&Item, SystemTime) -> Option<String>,
 ) {
     if items.is_empty() {
-        ui.painter().text(inner.center(), Align2::CENTER_CENTER, empty, FontId::proportional(13.0), theme::MUTED);
+        ui.painter().text(inner.center(), Align2::CENTER_CENTER, empty, FontId::proportional(13.0), theme::muted());
         return;
     }
     let fit = ((inner.height() / ROW).floor() as usize).max(1);
@@ -533,16 +545,16 @@ fn list(
         painter.text(Pos2::new(x + 6.0, y1), Align2::CENTER_CENTER, item.state.glyph(rows.now), FontId::monospace(13.0), item.state.color());
         let mut room = rect.right() - 10.0 - (x + 20.0);
         if let Some(text) = right(item, rows.wall) {
-            let r = text_in(painter, Pos2::new(rect.right() - 10.0, y1), Align2::RIGHT_CENTER, &text, 12.0, theme::MUTED, room * 0.4);
+            let r = text_in(painter, Pos2::new(rect.right() - 10.0, y1), Align2::RIGHT_CENTER, &text, 12.0, theme::muted(), room * 0.4);
             room -= r.width() + 10.0;
         }
-        let color = if resp.hovered() { Color32::WHITE } else { theme::TEXT };
+        let color = if resp.hovered() { theme::strong() } else { theme::text() };
         text_in(painter, Pos2::new(x + 20.0, y1), Align2::LEFT_CENTER, &item.label, 13.5, color, room);
         let under = match &item.prompt {
             Some(p) => format!("{}  ·  {}", item.folder, p.split_whitespace().collect::<Vec<_>>().join(" ")),
             None => item.folder.clone(),
         };
-        text_in(painter, Pos2::new(x + 20.0, y2), Align2::LEFT_CENTER, &under, 12.0, theme::MUTED, rect.right() - 10.0 - (x + 20.0));
+        text_in(painter, Pos2::new(x + 20.0, y2), Align2::LEFT_CENTER, &under, 12.0, theme::muted(), rect.right() - 10.0 - (x + 20.0));
     }
     if items.len() > shown {
         let y = inner.top() + shown as f32 * ROW + 12.0;
@@ -551,7 +563,7 @@ fn list(
             Align2::LEFT_CENTER,
             format!("+ {} more", items.len() - shown),
             FontId::proportional(12.0),
-            theme::MUTED,
+            theme::muted(),
         );
     }
 }
@@ -562,9 +574,9 @@ fn row(ui: &mut egui::Ui, rect: Rect, id: egui::Id, tab: u64, rows: &mut Rows) -
     rows.list.push(tab);
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     if index == rows.selected {
-        ui.painter().rect_filled(rect, 7.0, theme::SIDEBAR_ACTIVE);
+        ui.painter().rect_filled(rect, 7.0, theme::sidebar_active());
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 7.0, theme::SIDEBAR_HOVER);
+        ui.painter().rect_filled(rect, 7.0, theme::sidebar_hover());
     }
     if resp.clicked() {
         rows.go = Some(tab);
@@ -585,7 +597,7 @@ fn projects(ui: &mut egui::Ui, inner: Rect, folders: &[Folder], rows: &mut Rows)
         let painter = ui.painter();
         let mut x = rect.right() - 10.0;
         if folder.shells > 0 {
-            let r = painter.text(Pos2::new(x, y), Align2::RIGHT_CENTER, format!("{} $", folder.shells), FontId::monospace(11.0), theme::MUTED);
+            let r = painter.text(Pos2::new(x, y), Align2::RIGHT_CENTER, format!("{} $", folder.shells), FontId::monospace(11.0), theme::muted());
             x = r.left() - 8.0;
         }
         for state in folder.states.iter().rev().take(12) {
@@ -593,7 +605,7 @@ fn projects(ui: &mut egui::Ui, inner: Rect, folders: &[Folder], rows: &mut Rows)
             x -= 11.0;
         }
         let room = x - (rect.left() + 10.0) - 6.0;
-        text_in(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_CENTER, &folder.name, 13.0, theme::TEXT, room);
+        text_in(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_CENTER, &folder.name, 13.0, theme::text(), room);
     }
 }
 
@@ -601,10 +613,10 @@ fn projects(ui: &mut egui::Ui, inner: Rect, folders: &[Folder], rows: &mut Rows)
 fn glance(ui: &mut egui::Ui, inner: Rect, board: &Board) {
     let count = |f: fn(State) -> bool| board.items.iter().filter(|i| f(i.state)).count();
     let stats = [
-        (count(State::waiting), "waiting", theme::NEEDS_INPUT),
-        (count(State::working), "working", theme::BUSY),
-        (board.items.iter().filter(|i| i.state != State::Ended).count(), "sessions", theme::CLAUDE),
-        (board.folders.len(), "projects", theme::TEXT),
+        (count(State::waiting), "waiting", theme::needs_input()),
+        (count(State::working), "working", theme::busy()),
+        (board.items.iter().filter(|i| i.state != State::Ended).count(), "sessions", theme::claude()),
+        (board.folders.len(), "projects", theme::text()),
     ];
     let painter = ui.painter();
     let per_row = if inner.width() >= 300.0 { 4 } else { 2 };
@@ -613,7 +625,7 @@ fn glance(ui: &mut egui::Ui, inner: Rect, board: &Board) {
         let min = inner.min + Vec2::new((n % per_row) as f32 * cell.x, (n / per_row) as f32 * cell.y);
         let c = Rect::from_min_size(min, cell).center();
         painter.text(c - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, value.to_string(), FontId::proportional(26.0), *color);
-        painter.text(c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, *label, FontId::proportional(11.5), theme::MUTED);
+        painter.text(c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, *label, FontId::proportional(11.5), theme::muted());
     }
 }
 
