@@ -57,6 +57,44 @@ pub struct Saved {
     /// panel doesn't ask again. Preferences can still add them.
     #[serde(default)]
     pub user_hooks_declined: bool,
+    /// Minutes with no input before the overview opens. None means
+    /// `overview::IDLE_MINUTES`.
+    #[serde(default)]
+    pub idle_minutes: Option<u32>,
+    /// Caps Lock is Esc while an editor tab has the keyboard. None (an
+    /// older state file) means yes.
+    #[serde(default)]
+    pub caps_esc: Option<bool>,
+    /// System, Dark or Light. None (an older state file) means System.
+    #[serde(default)]
+    pub appearance: Option<Appearance>,
+    /// Whether the window was drawn light when this was saved. The editor (a
+    /// separate process) can't see macOS's setting through the terminal, so
+    /// on System it goes by this.
+    #[serde(default)]
+    pub light: bool,
+}
+
+/// Light or dark, or whichever macOS is using.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Dark, Appearance::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Dark => "Dark",
+            Appearance::Light => "Light",
+        }
+    }
 }
 
 /// How the editor (`huckit edit`) takes keys: like most Mac editors, or vim.
@@ -189,23 +227,24 @@ fn state_file() -> PathBuf {
     data_dir().join("state.json")
 }
 
-/// The editor's keymap, read on its own so the editor (a separate process)
-/// doesn't need the rest of the state. Also returns the file's modification
-/// time, so the editor can tell when to read it again.
-pub fn load_keymap() -> (Keymap, Option<std::time::SystemTime>) {
+/// The editor's keymap and whether to draw light, read on their own so the
+/// editor (a separate process) doesn't need the rest of the state. Also
+/// returns the file's modification time, so the editor can tell when to read
+/// it again.
+pub fn load_editor_prefs() -> (Keymap, bool, Option<std::time::SystemTime>) {
     #[derive(Deserialize)]
     struct Only {
         #[serde(default)]
         keymap: Option<Keymap>,
+        #[serde(default)]
+        light: bool,
     }
     let path = state_file();
     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let keymap = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Only>(&s).ok())
-        .and_then(|o| o.keymap)
-        .unwrap_or_default();
-    (keymap, modified)
+    let only = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Only>(&s).ok());
+    let keymap = only.as_ref().and_then(|o| o.keymap).unwrap_or_default();
+    let light = only.is_some_and(|o| o.light);
+    (keymap, light, modified)
 }
 
 pub fn state_modified() -> Option<std::time::SystemTime> {
@@ -281,6 +320,19 @@ mod tests {
         assert_eq!(old.keymap, None);
         let json = serde_json::to_string(&Saved { keymap: Some(Keymap::Standard), ..Default::default() }).unwrap();
         assert!(json.contains(r#""keymap":"standard""#), "{json}");
+    }
+
+    #[test]
+    fn appearance_in_state_file() {
+        let saved: Saved = serde_json::from_str(r#"{"tabs":[],"appearance":"light","light":true}"#).unwrap();
+        assert_eq!(saved.appearance, Some(Appearance::Light));
+        assert!(saved.light);
+        // An older file follows macOS, and the editor draws dark until told.
+        let old: Saved = serde_json::from_str(r#"{"tabs":[]}"#).unwrap();
+        assert_eq!(old.appearance.unwrap_or_default(), Appearance::System);
+        assert!(!old.light);
+        let json = serde_json::to_string(&Saved { appearance: Some(Appearance::Dark), ..Default::default() }).unwrap();
+        assert!(json.contains(r#""appearance":"dark""#), "{json}");
     }
 
     #[test]

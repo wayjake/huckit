@@ -224,6 +224,8 @@ pub struct Hit {
     pub tree: Rect,
     pub divider: Option<u16>,
     pub toggle: Rect,
+    /// The tree's "changed" / "all files" switch, while reviewing.
+    pub tree_mode: Rect,
     pub header_path: Rect,
     pub list: Rect,
     /// Breadcrumb segments in the listing header.
@@ -244,6 +246,8 @@ pub struct App {
     pub tree_visible: bool,
     pub tree_width: u16,
     pub show_hidden: bool,
+    /// While reviewing, the tree lists only the changed files.
+    pub changed_only: bool,
     pub doc: Option<Doc>,
     /// Waiting on "save changes?" before doing this.
     pub prompt: Option<After>,
@@ -295,9 +299,10 @@ pub struct Review {
 
 impl App {
     fn new(root: PathBuf, open: Option<PathBuf>, diff: Option<Option<String>>) -> App {
-        let (keymap, state_modified) = state::load_keymap();
+        let (keymap, light, state_modified) = state::load_editor_prefs();
+        crate::theme::set_light(light);
         let mut tree = Tree::new(root.clone());
-        tree.rebuild(false);
+        tree.rebuild(false, None);
         let mut app = App {
             listing: Listing::new(root.clone(), false),
             root,
@@ -306,6 +311,7 @@ impl App {
             tree_visible: true,
             tree_width: 30,
             show_hidden: false,
+            changed_only: true,
             doc: None,
             prompt: None,
             find: None,
@@ -401,14 +407,16 @@ impl App {
         }
     }
 
-    /// Picks up a keymap changed in Huckit's Preferences.
+    /// Picks up a keymap changed in Huckit's Preferences, and a switch
+    /// between light and dark.
     fn check_keymap(&mut self) {
         let modified = state::state_modified();
         if modified == self.state_modified {
             return;
         }
         self.state_modified = modified;
-        let (keymap, _) = state::load_keymap();
+        let (keymap, light, _) = state::load_editor_prefs();
+        crate::theme::set_light(light);
         if keymap == self.keymap {
             return;
         }
@@ -456,8 +464,41 @@ impl App {
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_refresh = Instant::now();
             self.listing.refresh(self.show_hidden);
-            self.tree.rebuild(self.show_hidden);
+            self.rebuild_tree();
         }
+    }
+
+    /// Read the file tree again: only the changes while reviewing with
+    /// `changed_only`, or everything.
+    fn rebuild_tree(&mut self) {
+        let changes = self.review.as_ref().and_then(|r| r.changes.as_ref()).filter(|_| self.changed_only);
+        self.tree.rebuild(self.show_hidden, changes);
+    }
+
+    /// Scroll the tree so `path`'s row shows.
+    fn scroll_tree_to(&mut self, path: &Path) {
+        if let Some(i) = self.tree.rows.iter().position(|r| r.path == path) {
+            let h = self.hit.tree.height.max(1) as usize;
+            if i < self.tree.scroll || i >= self.tree.scroll + h {
+                self.tree.scroll = i.saturating_sub(h / 3);
+            }
+        }
+    }
+
+    /// ⌃L (⌘L): the tree lists only changed files, or all of them.
+    fn toggle_changed_only(&mut self) {
+        if self.review.as_ref().and_then(|r| r.changes.as_ref()).is_none() {
+            self.say("Not showing changes. Open this from a worktree in Huckit's sidebar, or run huckit edit --diff.", Tone::Info);
+            return;
+        }
+        self.changed_only = !self.changed_only;
+        self.tree_visible = true;
+        self.tree.scroll = 0;
+        self.rebuild_tree();
+        if let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) {
+            self.scroll_tree_to(&path);
+        }
+        self.say(if self.changed_only { "Files: changed only" } else { "Files: all" }, Tone::Info);
     }
 
     /// Take in what the review's thread found.
@@ -484,15 +525,16 @@ impl App {
         let base = changes.base.name.clone();
         let none = changes.files.is_empty();
         if first {
-            // Open the folders on the way to each change, within reason.
+            // Open the folders on the way to each change, within reason,
+            // for when the tree shows all files.
             for path in changes.present().into_iter().take(200) {
                 self.tree.reveal(path);
             }
-            self.tree.rebuild(self.show_hidden);
         }
         if let Some(review) = &mut self.review {
             review.changes = Some(changes);
         }
+        self.rebuild_tree();
         if first && self.doc.is_none() {
             match opened {
                 Some(path) => self.open(&path),
@@ -615,13 +657,8 @@ impl App {
                     self.message = None;
                 }
                 self.tree.reveal(path);
-                self.tree.rebuild(self.show_hidden);
-                if let Some(i) = self.tree.rows.iter().position(|r| r.path == path) {
-                    let h = self.hit.tree.height.max(1) as usize;
-                    if i < self.tree.scroll || i >= self.tree.scroll + h {
-                        self.tree.scroll = i.saturating_sub(h / 3);
-                    }
-                }
+                self.rebuild_tree();
+                self.scroll_tree_to(path);
                 self.doc = Some(doc);
                 self.view = View::Editor;
                 self.find = None;
@@ -684,7 +721,7 @@ impl App {
             Ok(()) => {
                 let name = doc.name();
                 self.say(format!("Saved {name}"), Tone::Info);
-                self.tree.rebuild(self.show_hidden);
+                self.rebuild_tree();
                 self.refresh_hunks();
                 if let Some(r) = &self.review {
                     r.watcher.poke();
@@ -727,7 +764,7 @@ impl App {
     fn toggle_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
         self.listing.refresh(self.show_hidden);
-        self.tree.rebuild(self.show_hidden);
+        self.rebuild_tree();
         self.say(if self.show_hidden { "Showing hidden files" } else { "Hiding hidden files" }, Tone::Info);
     }
 
@@ -1096,6 +1133,10 @@ impl App {
                     self.tree_visible = !self.tree_visible;
                     return;
                 }
+                'l' => {
+                    self.toggle_changed_only();
+                    return;
+                }
                 'j' if sup => {
                     self.next_change(!shift);
                     return;
@@ -1416,6 +1457,10 @@ impl App {
             self.tree_visible = !self.tree_visible;
             return;
         }
+        if inside(self.hit.tree_mode, x, y) {
+            self.toggle_changed_only();
+            return;
+        }
         if inside(self.hit.header_path, x, y) {
             if let Some(dir) = self.doc.as_ref().and_then(|d| d.path.parent()).map(Path::to_path_buf) {
                 let name = self.doc.as_ref().unwrap().name();
@@ -1434,7 +1479,7 @@ impl App {
             if let Some(row) = self.tree.rows.get(i).cloned() {
                 if row.is_dir {
                     self.tree.toggle(&row.path);
-                    self.tree.rebuild(self.show_hidden);
+                    self.rebuild_tree();
                 } else {
                     self.request_open(&row.path);
                 }

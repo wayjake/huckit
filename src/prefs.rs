@@ -1,11 +1,12 @@
-//! Preferences (⌘,): the editor's keys, update checks, the overview, and
-//! the intro.
+//! Preferences (⌘,): appearance, the editor's keys, update checks, the
+//! overview, and the intro.
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 
 use crate::dialog;
 use crate::intro;
-use crate::state::Keymap;
+use crate::overview;
+use crate::state::{Appearance, Keymap};
 use crate::theme;
 
 const WIDTH: f32 = 480.0;
@@ -13,6 +14,8 @@ const WIDTH: f32 = 480.0;
 pub enum Outcome {
     Open,
     Close,
+    /// Light, dark, or as macOS is.
+    Appearance(Appearance),
     /// Pick these editor keys. Open editor tabs switch to them.
     Keymap(Keymap),
     CheckUpdates(bool),
@@ -21,15 +24,28 @@ pub enum Outcome {
     IdleOverview(bool),
     /// Add our hooks to Claude's own settings, or take them out.
     UserHooks(bool),
+    /// After this many minutes away.
+    IdleMinutes(u32),
+    /// Caps Lock is Esc in the editor, or not.
+    CapsEsc(bool),
     Intro,
 }
 
-pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overview: bool, user_hooks: bool) -> Outcome {
+/// Help text under a setting. 12 points: egui's small style (9) is too
+/// small to read comfortably.
+fn help(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::muted())).wrap());
+}
+
+pub fn show(ctx: &egui::Context, appearance: Appearance, keymap: Keymap, check_updates: bool, idle_overview: bool, idle_minutes: u32, caps_esc: bool, user_hooks: bool) -> Outcome {
+    // ↑ ↓ pick the editor keys, until Tab has put the keyboard on a control:
+    // then egui moves between controls with them, and Space picks.
+    let tabbing = ctx.memory(|m| m.focused().is_some());
     let (escape, up, down) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::NONE, Key::Escape),
-            i.consume_key(Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            !tabbing && i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            !tabbing && i.consume_key(Modifiers::NONE, Key::ArrowDown),
         )
     });
     // Scrolls in a short window; the shortest is 320 points.
@@ -37,7 +53,7 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
     let (outcome, outside) = dialog::modal(ctx, WIDTH, |ui| {
         let mut outcome = Outcome::Open;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Preferences").size(19.0).strong().color(theme::TEXT));
+            ui.label(RichText::new("Preferences").size(19.0).strong().color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(RichText::new("Done").strong())).clicked() {
                     outcome = Outcome::Close;
@@ -46,12 +62,26 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
         });
 
         egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+            heading(ui, "Appearance");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for option in Appearance::ALL {
+                    if ui.radio(appearance == option, option.label()).clicked() && option != appearance {
+                        outcome = Outcome::Appearance(option);
+                    }
+                }
+            });
+            help(
+                ui,
+                "System follows macOS. Claude Code has its own colors: pick a matching theme with /theme in Claude.",
+            );
+
             heading(ui, "Editor keys");
             ui.add(
                 egui::Label::new(
                     RichText::new("For the editor ⌘O opens. Editor tabs that are already open switch within a second.")
                         .size(13.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 )
                 .wrap(),
             );
@@ -62,19 +92,25 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
                 }
                 ui.add_space(6.0);
             }
+            let mut on = caps_esc;
+            if ui.checkbox(&mut on, "Caps Lock is Esc in the editor").changed() {
+                outcome = Outcome::CapsEsc(on);
+            }
+            help(
+                ui,
+                "While an editor tab is in front. Huckit remaps the key with macOS's hidutil and puts it back \
+                     when you switch away. Does nothing if you already remap Caps Lock.",
+            );
 
             heading(ui, "Updates");
             let mut on = check_updates;
             if ui.checkbox(&mut on, "Update automatically").changed() {
                 outcome = Outcome::CheckUpdates(on);
             }
-            ui.label(
-                RichText::new(
-                    "Checks GitHub every hour, downloads a new release in the background, and installs it when \
+            help(
+                ui,
+                "Checks GitHub every hour, downloads a new release in the background, and installs it when \
                      you quit. Off, the sidebar offers new releases and waits for you.",
-                )
-                .small()
-                .color(theme::MUTED),
             );
             ui.add_space(4.0);
             if ui.button("Check now").clicked() {
@@ -83,16 +119,27 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
 
             heading(ui, "Overview");
             let mut on = idle_overview;
-            if ui.checkbox(&mut on, "Show the overview after 10 minutes away").changed() {
+            let label = format!("Show the overview after {} away", overview::minutes_label(idle_minutes));
+            if ui.checkbox(&mut on, label).changed() {
                 outcome = Outcome::IdleOverview(on);
             }
-            ui.label(
-                RichText::new(
-                    "What's waiting on you, what's working, and your recent sessions, when you come back. \
+            // A row of choices: a dropdown's popup would open behind this
+            // dialog, which is drawn above popups.
+            ui.add_enabled_ui(idle_overview, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    for m in overview::IDLE_CHOICES {
+                        if ui.selectable_label(m == idle_minutes, m.to_string()).clicked() && m != idle_minutes {
+                            outcome = Outcome::IdleMinutes(m);
+                        }
+                    }
+                    ui.label(RichText::new("minutes").color(theme::muted()));
+                });
+            });
+            help(
+                ui,
+                "What's waiting on you, what's working, and your recent sessions, when you come back. \
                      ⌘B opens it any time.",
-                )
-                .small()
-                .color(theme::MUTED),
             );
 
             heading(ui, "Claude status");
@@ -100,14 +147,11 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
             if ui.checkbox(&mut on, "Show the status of a Claude you start by typing claude").changed() {
                 outcome = Outcome::UserHooks(on);
             }
-            ui.label(
-                RichText::new(
-                    "Huckit learns what each Claude is doing from hooks. It adds them to the Claude sessions it \
+            help(
+                ui,
+                "Huckit learns what each Claude is doing from hooks. It adds them to the Claude sessions it \
                      starts. This adds them to ~/.claude/settings.json too, so every Claude in a Huckit tab has \
                      them. They do nothing outside Huckit. A Claude reads them when it starts.",
-                )
-                .small()
-                .color(theme::MUTED),
             );
 
             heading(ui, "Intro");
@@ -116,7 +160,7 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
             }
         });
         ui.add_space(10.0);
-        ui.label(RichText::new("↑ ↓ to pick keys · Esc to close").small().color(theme::MUTED));
+        help(ui, "↑ ↓ to pick keys · Esc to close");
         outcome
     });
     if escape || outside {
@@ -133,6 +177,6 @@ pub fn show(ctx: &egui::Context, keymap: Keymap, check_updates: bool, idle_overv
 
 fn heading(ui: &mut egui::Ui, title: &str) {
     ui.add_space(14.0);
-    ui.label(RichText::new(title).size(14.5).strong().color(theme::TEXT));
+    ui.label(RichText::new(title).size(14.5).strong().color(theme::text()));
     ui.add_space(4.0);
 }

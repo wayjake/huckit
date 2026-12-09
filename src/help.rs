@@ -65,7 +65,7 @@ pub fn show(ctx: &egui::Context, help: &mut Help, keymap: Keymap) -> Outcome {
         let mut outcome = Outcome::Open;
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Help").size(19.0).strong().color(theme::TEXT));
+            ui.label(RichText::new("Help").size(19.0).strong().color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(RichText::new("Done").strong())).clicked() {
                     close = true;
@@ -77,7 +77,7 @@ pub fn show(ctx: &egui::Context, help: &mut Help, keymap: Keymap) -> Outcome {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (page, name) in PAGES {
                 let on = help.page == page;
-                let text = RichText::new(name).size(13.5).color(if on { theme::TEXT } else { theme::MUTED });
+                let text = RichText::new(name).size(13.5).color(if on { theme::text() } else { theme::muted() });
                 if ui.add(egui::Button::new(text).selected(on).min_size(Vec2::new(64.0, 24.0))).clicked() {
                     help.page = page;
                 }
@@ -113,16 +113,20 @@ pub fn show(ctx: &egui::Context, help: &mut Help, keymap: Keymap) -> Outcome {
             if ui.button("What's new").clicked() {
                 outcome = Outcome::WhatsNew;
             }
+        });
+        ui.add_space(4.0);
+        // The keys on the left, the version on the right, on a line of their
+        // own: at a readable size they don't fit beside the buttons.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("← → to change page · ↑ ↓ to scroll · Esc to close").small().color(theme::muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{} · github.com/wayjake/huckit/issues", intro::version_label()))
                         .small()
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             });
         });
-        ui.add_space(2.0);
-        ui.label(RichText::new("← → to change page · ↑ ↓ to scroll · Esc to close").small().color(theme::MUTED));
         (close, outcome)
     });
     if close || outside || escape {
@@ -151,7 +155,8 @@ fn basics(ui: &mut egui::Ui) {
             ("⌘T", "A new shell in this tab's folder."),
             ("⌘N", "A new tab in a folder you pick. Recent folders come first; type to search, or type a path like Desktop/site. Tab looks inside the selected folder. ⌘Enter starts Claude there."),
             ("⌘1 … ⌘9", "Jump to a folder. ⌘9 is always the last one."),
-            ("⌃Tab", "The next folder. ⌃⇧Tab goes back."),
+            ("⌃Tab", "The next tab running Claude, in any folder. ⌃⇧Tab goes back."),
+            ("⌃⌥Tab", "The next folder. ⌃⌥⇧Tab goes back."),
             ("⌘⇧]  ⌘⇧[", "The next or previous tab in this folder."),
             ("⌘W", "Close the tab."),
         ],
@@ -167,7 +172,7 @@ fn basics(ui: &mut egui::Ui) {
         "A git worktree shows under the repo it belongs to, with the tabs working in it under it, Claude's \
          included. Click a worktree to see what changed in it since its base branch, in the editor: changed \
          files are colored in the file tree, changed lines get a bar in the gutter, and ⌘J goes to the next \
-         change. Right-click a worktree to open a tab there or to remove it. Removing asks first, and keeps \
+         change. The tree lists only changed files until you click changed above it or press ⌘L. Right-click a worktree to open a tab there or to remove it. Removing asks first, and keeps \
          a branch whose commits aren't merged.",
     );
     section(ui, "What the sidebar icons mean");
@@ -252,13 +257,13 @@ fn editor(ui: &mut egui::Ui, help: &mut Help, keymap: Keymap) {
     );
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Your editor keys:").size(13.5).color(theme::MUTED));
-        ui.label(RichText::new(keymap.label()).size(13.5).strong().color(theme::TEXT));
-        ui.label(RichText::new("(change them in Preferences)").size(13.5).color(theme::MUTED));
+        ui.label(RichText::new("Your editor keys:").size(13.5).color(theme::muted()));
+        ui.label(RichText::new(keymap.label()).size(13.5).strong().color(theme::text()));
+        ui.label(RichText::new("(change them in Preferences)").size(13.5).color(theme::muted()));
     });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Show:").size(13.0).color(theme::MUTED));
+        ui.label(RichText::new("Show:").size(13.0).color(theme::muted()));
         for k in [Keymap::Standard, Keymap::Vim] {
             if ui.selectable_label(help.keys == k, format!("{} keys", k.label())).clicked() {
                 help.keys = k;
@@ -275,7 +280,9 @@ fn editor(ui: &mut egui::Ui, help: &mut Help, keymap: Keymap) {
         &[
             ("⌘B", "Show or hide the file tree. Drag its edge to resize it."),
             ("⌃O", "Back to the folder listing; Esc there returns to the file."),
+            ("Caps Lock", "Esc, while an editor tab is in front. Turn it off in Preferences."),
             ("⌘J  ⌘⇧J", "Next or previous change, when it's showing a worktree's changes."),
+            ("⌘L", "List only the changed files in the tree, or all of them, when it's showing a worktree's changes."),
             ("⌘W  ⌃Q", "Quit the editor, which closes its tab. Unsaved edits get a Save / Don't save prompt."),
         ],
     );
@@ -391,7 +398,8 @@ fn all_keys(ui: &mut egui::Ui) {
             ("⌘P", "Show or hide what you asked this Claude session."),
             ("⌘W", "Close the tab."),
             ("⌘1 … ⌘9", "Jump to a folder (⌘9 is the last one)."),
-            ("⌃Tab  ⌃⇧Tab", "Next or previous folder."),
+            ("⌃Tab  ⌃⇧Tab", "Next or previous tab running Claude, in any folder."),
+            ("⌃⌥Tab  ⌃⌥⇧Tab", "Next or previous folder."),
             ("⌘⇧]  ⌘⇧[", "Next or previous tab in this folder. ⌘⌥↓ and ⌘⌥↑ too."),
         ],
     );
@@ -410,7 +418,7 @@ fn all_keys(ui: &mut egui::Ui) {
     keys(
         ui,
         &[
-            ("⌘B", "Overview: what's waiting on you (longest first), what's working, recent sessions, and each project. It also opens after 10 minutes away."),
+            ("⌘B", "Overview: what's waiting on you (longest first), what's working, recent sessions, and each project. It also opens after 10 minutes away; change that in Preferences."),
             ("⌘,", "Preferences: the editor's keys, update checks, and the overview."),
             ("⌘/", "This help."),
             ("⌘Q", "Quit. Your tabs come back next time."),
@@ -422,12 +430,12 @@ fn all_keys(ui: &mut egui::Ui) {
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
-    ui.label(RichText::new(title).size(14.5).strong().color(theme::TEXT));
+    ui.label(RichText::new(title).size(14.5).strong().color(theme::text()));
     ui.add_space(4.0);
 }
 
 fn para(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(13.5).color(theme::MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(13.5).color(theme::muted())).wrap());
     ui.add_space(4.0);
 }
 
@@ -439,7 +447,7 @@ fn keys(ui: &mut egui::Ui, rows: &[(&str, &str)]) {
                 ui.set_min_width(KEY_COLUMN);
                 keycap(ui, key);
             });
-            ui.add(egui::Label::new(RichText::new(*text).size(13.5).color(theme::TEXT)).wrap());
+            ui.add(egui::Label::new(RichText::new(*text).size(13.5).color(theme::text())).wrap());
         });
         ui.add_space(3.0);
     }
@@ -458,7 +466,7 @@ pub fn draw_prefs_icon(painter: &egui::Painter, center: egui::Pos2, color: egui:
     for (dy, knob) in [(-4.5, 3.0), (0.0, -3.0), (4.5, 1.0)] {
         let y = center.y + dy;
         painter.line_segment([egui::pos2(center.x - 6.5, y), egui::pos2(center.x + 6.5, y)], stroke);
-        painter.circle_filled(egui::pos2(center.x + knob, y), 1.9, theme::rgb(theme::BG));
+        painter.circle_filled(egui::pos2(center.x + knob, y), 1.9, theme::rgb(theme::bg()));
         painter.circle_stroke(egui::pos2(center.x + knob, y), 1.9, stroke);
     }
 }

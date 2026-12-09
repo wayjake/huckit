@@ -102,14 +102,15 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘P | Show or hide the panel of what you asked this Claude session |
 | ⌘W | Close tab |
 | ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
-| ⌃Tab / ⌃⇧Tab | Next / previous folder |
+| ⌃Tab / ⌃⇧Tab | Next / previous tab running Claude, across every folder in sidebar order |
+| ⌃⌥Tab / ⌃⌥⇧Tab | Next / previous folder |
 | ⌘⇧] / ⌘⇧[ (or ⌘⌥↓ / ⌘⌥↑) | Next / previous tab in this folder |
 | ⌘C / ⌘V | Copy selection / paste |
 | ⌘K | Clear scrollback |
 | ⌘-click | Open the link under the pointer (hold ⌘ to see it underlined) |
 | ⌘= / ⌘- / ⌘0 | Bigger, smaller, normal size for the pane under the pointer: the terminal's font, the sidebar, or the ⌘P panel. Each keeps its own size |
-| ⌘B | Overview: which sessions are waiting on you (longest first), which are working, your recent sessions, and each project. It also opens by itself after 10 minutes with no input; turn that off in Preferences. The grid icon at the top right opens it too |
-| ⌘, | Preferences: the editor's keys, automatic updates, and the overview |
+| ⌘B | Overview: which sessions are waiting on you (longest first), which are working, your recent sessions, and each project. It also opens by itself after 10 minutes with no input; change the wait or turn that off in Preferences. The grid icon at the top right opens it too |
+| ⌘, | Preferences: light or dark (or as macOS is), the editor's keys, automatic updates, and the overview |
 | ⌘/ | Help: how Huckit works, and every key. The **?** at the top right opens it too |
 
 Links are found two ways: links a program marks up (OSC 8, which Claude Code
@@ -155,6 +156,7 @@ editor tabs that are already open switch within a second.
 | ⌘A | Select all |
 | ⌘F / ⌃F | Find. Return for the next match, ⇧Return for the previous one, Esc to close |
 | ⌘B / ⌃B | Show or hide the file tree |
+| ⌘L / ⌃L | While showing changes, list only changed files in the tree, or all of them |
 | ⌃O | Back to the folder listing (Esc there returns to the file) |
 | ⌃W | Close the file |
 | ⌃R | Reload the file from disk |
@@ -173,7 +175,9 @@ branches last met, so later work on main doesn't show up. Commits,
 uncommitted edits and new files all count.
 
 Changed files are colored in the file tree and the listing, with **A** for
-added and **M** for modified. A folder holding changes gets a dot. In an open
+added and **M** for modified. A folder holding changes gets a dot. The file
+tree lists only the changed files at first. Click **changed** above it (or
+press ⌘L / ⌃L) to see all files, and again to go back. In an open
 file, changed lines have a bar in the gutter: green for added and yellow for
 changed. A red tick marks where lines were removed. ⌘J goes to the next
 change and on to the next file. ⌘⇧J goes back. The marks follow Claude's
@@ -206,6 +210,13 @@ it doesn't use itself to the editor as CSI-u keys with the Super modifier
 (the kitty keyboard protocol's encoding), but only while the editor is in the
 foreground. In other terminals, use the ⌃ keys. Esc goes to the editor as a
 CSI-u key too, so `Esc` followed quickly by `:w` can't read as ⌥:.
+
+While an editor tab is in front, Caps Lock is Esc. Huckit can't see Caps
+Lock itself, and macOS ignores a quick tap of it, so Huckit remaps the key
+with `hidutil` and puts it back as soon as you switch to another tab or app.
+The mappings it replaced wait in `capslock.json` in the data folder, so the
+next launch puts them back if Huckit quits without doing so. If you already
+remap Caps Lock, it leaves yours alone. Turn it off in Preferences (⌘,).
 
 When the open file changes on disk (Claude edited it, say) and you have no
 unsaved edits, it reloads. If you do, the status line says so: ⌃R takes the
@@ -374,6 +385,7 @@ about 200 MB for each `claude` process it runs.
 | `src/intro.rs` | The first-run intro, ending with the choice of editor keys |
 | `src/help.rs` | Help (⌘/ or the **?** at the top right) |
 | `src/prefs.rs` | Preferences (⌘,) |
+| `src/theme.rs` | The dark and light palettes: the window's colors and the terminal's. A test checks both for WCAG AA contrast |
 | `src/app.rs` | Sidebar, shortcuts, the terminal widget |
 | `src/snapshot.rs` | Debug screenshots (see CLAUDE.md) |
 | `src/editor/` | `huckit edit`: the text editor (ratatui). `buffer.rs` (text, cursor, undo), `vim.rs` (vim keys) and `highlight.rs` have no UI and are unit-tested. `changes.rs` runs git for `--diff` on a thread of its own |

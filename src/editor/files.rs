@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use super::changes::Changes;
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub name: String,
@@ -131,27 +133,49 @@ pub struct TreeRow {
 pub struct Tree {
     pub root: PathBuf,
     pub expanded: HashSet<PathBuf>,
+    /// Folders closed by hand while showing only changes, where every
+    /// folder starts open.
+    pub collapsed: HashSet<PathBuf>,
+    /// Showing only changed files, as of the last rebuild.
+    pub only_changes: bool,
     pub rows: Vec<TreeRow>,
     pub scroll: usize,
 }
 
 impl Tree {
     pub fn new(root: PathBuf) -> Tree {
-        Tree { root, expanded: HashSet::new(), rows: Vec::new(), scroll: 0 }
+        Tree { root, expanded: HashSet::new(), collapsed: HashSet::new(), only_changes: false, rows: Vec::new(), scroll: 0 }
     }
 
-    pub fn rebuild(&mut self, show_hidden: bool) {
+    /// Read the tree again. With `changes`, list only the changed files
+    /// still on disk and the folders holding them, hidden or not.
+    pub fn rebuild(&mut self, show_hidden: bool, changes: Option<&Changes>) {
+        self.only_changes = changes.is_some();
         let mut rows = Vec::new();
-        self.walk(&self.root.clone(), 0, show_hidden, &mut rows);
+        self.walk(&self.root.clone(), 0, show_hidden, changes, &mut rows);
         self.rows = rows;
     }
 
-    fn walk(&self, dir: &Path, depth: usize, show_hidden: bool, rows: &mut Vec<TreeRow>) {
-        for e in read_dir(dir, show_hidden) {
-            let expanded = e.is_dir && self.expanded.contains(&e.path);
+    fn walk(&self, dir: &Path, depth: usize, show_hidden: bool, changes: Option<&Changes>, rows: &mut Vec<TreeRow>) {
+        for e in read_dir(dir, show_hidden || changes.is_some()) {
+            let expanded = match changes {
+                Some(c) if e.is_dir => {
+                    if !c.dirs.contains(&e.path) {
+                        continue;
+                    }
+                    !self.collapsed.contains(&e.path)
+                }
+                Some(c) => {
+                    if c.status(&e.path).is_none() {
+                        continue;
+                    }
+                    false
+                }
+                None => e.is_dir && self.expanded.contains(&e.path),
+            };
             rows.push(TreeRow { path: e.path.clone(), name: e.name, depth, is_dir: e.is_dir, expanded });
             if expanded {
-                self.walk(&e.path, depth + 1, show_hidden, rows);
+                self.walk(&e.path, depth + 1, show_hidden, changes, rows);
             }
         }
     }
@@ -162,20 +186,23 @@ impl Tree {
             let mut at = self.root.clone();
             for part in rel.parent().into_iter().flat_map(|p| p.components()) {
                 at.push(part);
+                self.collapsed.remove(&at);
                 self.expanded.insert(at.clone());
             }
         }
     }
 
     pub fn toggle(&mut self, path: &Path) {
-        if !self.expanded.remove(path) {
-            self.expanded.insert(path.to_path_buf());
+        let set = if self.only_changes { &mut self.collapsed } else { &mut self.expanded };
+        if !set.remove(path) {
+            set.insert(path.to_path_buf());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::changes::Status;
     use super::*;
 
     #[test]
@@ -192,12 +219,36 @@ mod tests {
         assert_eq!(read_dir(&base, true).len(), 4);
 
         let mut tree = Tree::new(base.clone());
-        tree.rebuild(false);
+        tree.rebuild(false, None);
         assert_eq!(tree.rows.len(), 3);
         tree.reveal(&base.join("src/inner/deep.rs"));
-        tree.rebuild(false);
+        tree.rebuild(false, None);
         let names: Vec<_> = tree.rows.iter().map(|r| (r.name.as_str(), r.depth)).collect();
         assert_eq!(names, [("src", 0), ("inner", 1), ("deep.rs", 2), ("A.md", 0), ("b.txt", 0)]);
+
+        // Only changes: every folder holding one open, hidden files too,
+        // and closing a folder there leaves the full tree alone.
+        let mut changes = Changes {
+            top: base.clone(),
+            base: crate::worktree::Base { name: "main".into(), commit: "x".into() },
+            files: Default::default(),
+            dirs: Default::default(),
+        };
+        changes.files.insert(base.join("src/inner/deep.rs"), Status::Modified);
+        changes.files.insert(base.join(".hidden"), Status::Added);
+        changes.files.insert(base.join("gone.txt"), Status::Deleted);
+        changes.dirs.extend([base.join("src"), base.join("src/inner")]);
+        let mut tree = Tree::new(base.clone());
+        tree.rebuild(false, Some(&changes));
+        let names: Vec<_> = tree.rows.iter().map(|r| (r.name.as_str(), r.depth)).collect();
+        assert_eq!(names, [("src", 0), ("inner", 1), ("deep.rs", 2), (".hidden", 0)]);
+        tree.toggle(&base.join("src"));
+        tree.rebuild(false, Some(&changes));
+        assert_eq!(tree.rows.len(), 2);
+        assert!(tree.expanded.is_empty());
+        tree.reveal(&base.join("src/inner/deep.rs"));
+        tree.rebuild(false, Some(&changes));
+        assert_eq!(tree.rows.len(), 4);
         let _ = std::fs::remove_dir_all(base);
     }
 

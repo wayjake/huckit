@@ -15,6 +15,7 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand,
 };
 
+use crate::capslock::CapsEsc;
 use crate::changelog;
 use crate::claude::{self, Activity, AgentStatus, ClaudeLaunch};
 use crate::dialog::{self, Outcome};
@@ -31,7 +32,7 @@ use crate::render::{self, Metrics};
 use crate::seek;
 use crate::session::{self, Session, SpawnOptions, Waker};
 use crate::snapshot;
-use crate::state::{self, Keymap, Saved, SavedTab};
+use crate::state::{self, Appearance, Keymap, Saved, SavedTab};
 use crate::theme;
 use crate::update::{self, Phase, Updater};
 use crate::worktree::{self, Worktree};
@@ -300,7 +301,7 @@ pub struct App {
     intro_pick: Keymap,
     /// When a key, click or pointer move last came in.
     last_input: Instant,
-    /// Open the overview after `overview::idle_after` with no input.
+    /// Open the overview after `idle_minutes` with no input.
     idle_overview: bool,
     /// The fleet panel is folded down to its header.
     fleet_folded: bool,
@@ -309,6 +310,12 @@ pub struct App {
     user_hooks: bool,
     /// You said no to adding them; the fleet panel doesn't ask again.
     user_hooks_declined: bool,
+    idle_minutes: u32,
+    /// Caps Lock is Esc while an editor tab has the keyboard.
+    caps_esc_pref: bool,
+    caps_esc: CapsEsc,
+    /// System, Dark or Light (Preferences).
+    appearance: Appearance,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -413,9 +420,15 @@ impl App {
             fleet_folded: false,
             user_hooks: claude::user_hooks_installed(),
             user_hooks_declined: false,
+            idle_minutes: overview::IDLE_MINUTES,
+            caps_esc_pref: true,
+            caps_esc: CapsEsc::start(),
+            appearance: Appearance::System,
         };
 
         app.restore(state::load());
+        // Draw the first frame in the right colors, not dark and then light.
+        app.apply_appearance(&cc.egui_ctx);
         if start.dir.is_some() || start.claude {
             let dir = start.dir.unwrap_or_else(|| fallback_cwd.clone());
             let launch = if start.claude { Launch::Claude(ClaudeLaunch::New) } else { Launch::Shell };
@@ -437,6 +450,9 @@ impl App {
         self.idle_overview = saved.idle_overview.unwrap_or(true);
         self.fleet_folded = saved.fleet_folded;
         self.user_hooks_declined = saved.user_hooks_declined;
+        self.idle_minutes = saved.idle_minutes.filter(|m| *m > 0).unwrap_or(overview::IDLE_MINUTES);
+        self.caps_esc_pref = saved.caps_esc.unwrap_or(true);
+        self.appearance = saved.appearance.unwrap_or_default();
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
         // Someone who saw the intro before it asked about editor keys gets
@@ -878,7 +894,7 @@ impl App {
         if !self.idle_overview || self.dialog.is_some() || self.intro.is_some() {
             return;
         }
-        if self.last_input.elapsed() >= overview::idle_after() {
+        if self.last_input.elapsed() >= overview::idle_after(self.idle_minutes) {
             self.open_dialog(Dialog::Overview(overview::View::new(Some(self.last_input))));
             ctx.request_repaint();
         }
@@ -997,10 +1013,14 @@ impl App {
                 changelog::Outcome::Open => {}
                 changelog::Outcome::Close => return,
             },
-            Dialog::Prefs => match prefs::show(ctx, self.keymap.unwrap_or_default(), self.check_updates, self.idle_overview, self.user_hooks) {
+            Dialog::Prefs => match prefs::show(ctx, self.appearance, self.keymap.unwrap_or_default(), self.check_updates, self.idle_overview, self.idle_minutes, self.caps_esc_pref, self.user_hooks) {
                 prefs::Outcome::Open => {}
                 prefs::Outcome::Close => return,
                 prefs::Outcome::Keymap(k) => self.set_keymap(k),
+                prefs::Outcome::Appearance(a) => {
+                    self.appearance = a;
+                    self.mark_dirty();
+                }
                 prefs::Outcome::CheckUpdates(on) => {
                     self.check_updates = on;
                     self.mark_dirty();
@@ -1010,6 +1030,14 @@ impl App {
                     self.mark_dirty();
                 }
                 prefs::Outcome::UserHooks(on) => self.set_user_hooks(on),
+                prefs::Outcome::IdleMinutes(minutes) => {
+                    self.idle_minutes = minutes;
+                    self.mark_dirty();
+                }
+                prefs::Outcome::CapsEsc(on) => {
+                    self.caps_esc_pref = on;
+                    self.mark_dirty();
+                }
                 prefs::Outcome::CheckNow => {
                     self.updater.dismissed = None;
                     self.updater.check_now();
@@ -1168,16 +1196,45 @@ impl App {
         self.activate_folder(&folder);
     }
 
-    fn cycle_tab_in_folder(&mut self, delta: isize) {
-        let Some(active) = self.active_tab() else { return };
-        let group = active.group.clone();
-        // In sidebar order: the repo's own tabs, then each worktree's by name.
+    /// A folder's tabs in sidebar order: the repo's own tabs, then each
+    /// worktree's by name.
+    fn tabs_in_folder(&self, group: &Path) -> Vec<u64> {
         let mut tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.group == group).collect();
         tabs.sort_by_key(|t| t.worktree.as_deref().map(|w| state::folder_name(w).to_lowercase()));
-        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        tabs.iter().map(|t| t.id).collect()
+    }
+
+    fn cycle_tab_in_folder(&mut self, delta: isize) {
+        let Some(active) = self.active_tab() else { return };
+        let ids = self.tabs_in_folder(&active.group.clone());
         let idx = ids.iter().position(|id| Some(*id) == self.active).unwrap_or(0) as isize;
         let next = ids[(idx + delta).rem_euclid(ids.len() as isize) as usize];
         self.activate(next);
+    }
+
+    /// ⌃Tab: the next tab running Claude, in sidebar order across every
+    /// folder (⌃⇧Tab the one before).
+    fn cycle_claude(&mut self, delta: isize) {
+        let order: Vec<u64> = self.folders().iter().flat_map(|(f, _)| self.tabs_in_folder(f)).collect();
+        let live: Vec<bool> = order.iter().map(|id| self.tab(*id).is_some_and(|t| t.claude_live())).collect();
+        if !live.contains(&true) {
+            self.toast("No Claude sessions running".into());
+            return;
+        }
+        let n = order.len() as isize;
+        // From a tab that isn't Claude, the next one after it in the sidebar.
+        let from = match order.iter().position(|id| Some(*id) == self.active) {
+            Some(i) => i as isize,
+            None if delta > 0 => -1,
+            None => n,
+        };
+        for step in 1..=n {
+            let i = (from + delta * step).rem_euclid(n) as usize;
+            if live[i] {
+                self.activate(order[i]);
+                return;
+            }
+        }
     }
 
     // ---- polling ---------------------------------------------------------
@@ -1444,8 +1501,36 @@ impl App {
             idle_overview: Some(self.idle_overview),
             fleet_folded: self.fleet_folded,
             user_hooks_declined: self.user_hooks_declined,
+            idle_minutes: Some(self.idle_minutes),
+            caps_esc: Some(self.caps_esc_pref),
+            appearance: Some(self.appearance),
+            light: theme::is_light(),
         });
         self.dirty_since = None;
+    }
+
+    /// Draws light or dark as the Appearance preference says, following
+    /// macOS on System. A switch is saved, so open editor tabs follow it.
+    fn apply_appearance(&mut self, ctx: &egui::Context) {
+        let preference = match self.appearance {
+            Appearance::System => egui::ThemePreference::System,
+            Appearance::Dark => egui::ThemePreference::Dark,
+            Appearance::Light => egui::ThemePreference::Light,
+        };
+        if ctx.options(|o| o.theme_preference) != preference {
+            ctx.set_theme(preference);
+            // The title bar's buttons and native menus follow the window's
+            // own appearance.
+            ctx.send_viewport_cmd(ViewportCommand::SetTheme(match self.appearance {
+                Appearance::System => egui::SystemTheme::SystemDefault,
+                Appearance::Dark => egui::SystemTheme::Dark,
+                Appearance::Light => egui::SystemTheme::Light,
+            }));
+        }
+        if theme::set_light(ctx.theme() == egui::Theme::Light) {
+            self.mark_dirty();
+            ctx.request_repaint();
+        }
     }
 
     fn toast(&mut self, message: String) {
@@ -1458,7 +1543,8 @@ impl App {
     fn shortcut(&mut self, ctx: &egui::Context, key: Key, m: Modifiers) -> bool {
         let cmd = m.mac_cmd || (m.command && !cfg!(target_os = "macos"));
         if m.ctrl && key == Key::Tab {
-            self.cycle_folder(if m.shift { -1 } else { 1 });
+            let delta = if m.shift { -1 } else { 1 };
+            if m.alt { self.cycle_folder(delta) } else { self.cycle_claude(delta) }
             return true;
         }
         if !cmd {
@@ -1634,6 +1720,15 @@ impl App {
         }
     }
 
+    /// Caps Lock is Esc while Huckit has the keyboard with an editor tab
+    /// showing. Focus is the window's own report, which a window opened in
+    /// the background never makes.
+    fn update_caps_esc(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused) == Some(true);
+        let editor = self.active.and_then(|id| self.tab(id)).is_some_and(|t| t.editor_running);
+        self.caps_esc.set(self.caps_esc_pref && focused && editor);
+    }
+
     /// While a dialog is open its text field takes the typing, and nothing
     /// reaches the shell. ⌘Q still quits.
     fn dialog_keys(&mut self, ctx: &egui::Context, events: &[Event]) {
@@ -1727,9 +1822,9 @@ impl App {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(24.0)), Sense::click());
                 let painter = ui.painter();
                 if resp.hovered() {
-                    painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                    painter.rect_filled(rect, 4.0, theme::sidebar_hover());
                 }
-                let name_color = if is_active_folder { theme::TEXT } else { theme::MUTED };
+                let name_color = if is_active_folder { theme::text() } else { theme::muted() };
                 // Stop short of the ⌘N shortcut (and the arrow after the name).
                 let mut job = egui::text::LayoutJob::single_section(
                     state::folder_name(&folder),
@@ -1749,7 +1844,7 @@ impl App {
                         Align2::RIGHT_CENTER,
                         format!("⌘{}", n + 1),
                         FontId::proportional(s(11.0)),
-                        theme::MUTED,
+                        theme::muted(),
                     );
                 }
                 let resp = resp.on_hover_text(state::tildify(&folder));
@@ -1776,9 +1871,9 @@ impl App {
                     let painter = ui.painter();
                     let selected = self.active == Some(id);
                     if selected {
-                        painter.rect_filled(rect, 4.0, theme::SIDEBAR_ACTIVE);
+                        painter.rect_filled(rect, 4.0, theme::sidebar_active());
                     } else if resp.hovered() {
-                        painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                        painter.rect_filled(rect, 4.0, theme::sidebar_hover());
                     }
                     let (icon, icon_color) = status_icon(tab, now);
                     painter.text(
@@ -1788,7 +1883,7 @@ impl App {
                         FontId::monospace(s(12.0)),
                         icon_color,
                     );
-                    let text_color = if selected { theme::TEXT } else { Color32::from_gray(0xa8) };
+                    let text_color = if selected { theme::text() } else { theme::soft() };
                     let log = self.prompt_logs.get(&id);
                     // A fork lists only what was asked in it. The parent's
                     // prompts it carries stay in the ⌘P panel. Each keeps its
@@ -1802,11 +1897,11 @@ impl App {
                     // count, and what Claude is busy with.
                     let mut right = 8.0 + if tab.unseen { s(14.0) } else { 0.0 } + if prompts.is_some() && !tab.expanded { s(20.0) } else { 0.0 };
                     if let Some(tag) = tab.activity_tag() {
-                        let galley = painter.layout_no_wrap(tag, FontId::proportional(s(10.5)), theme::MUTED);
+                        let galley = painter.layout_no_wrap(tag, FontId::proportional(s(10.5)), theme::muted());
                         // Never more than a third of the row, so the name still shows.
                         if galley.size().x < (width - s(34.0)) / 3.0 {
                             let pos = Pos2::new(rect.right() - right - galley.size().x, rect.center().y - galley.size().y / 2.0);
-                            painter.galley(pos, galley.clone(), theme::MUTED);
+                            painter.galley(pos, galley.clone(), theme::muted());
                             right += galley.size().x + s(8.0);
                         }
                     }
@@ -1828,7 +1923,7 @@ impl App {
                                 Align2::RIGHT_CENTER,
                                 own.len().to_string(),
                                 FontId::proportional(s(10.5)),
-                                theme::MUTED,
+                                theme::muted(),
                             );
                         }
                     }
@@ -1849,11 +1944,11 @@ impl App {
                         let painter = ui.painter();
                         if prompts.is_some() {
                             let x = r.left() + s(22.0);
-                            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+                            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(1.0, theme::sidebar_active()));
                         }
                         let effort = log.and_then(|l| l.effort.as_deref());
                         let mut x = r.left() + s(34.0);
-                        x = draw_badge(painter, Pos2::new(x, r.center().y), &prompts::model_label(model), theme::CLAUDE, z).right() + s(5.0);
+                        x = draw_badge(painter, Pos2::new(x, r.center().y), &prompts::model_label(model), theme::claude(), z).right() + s(5.0);
                         if let Some(effort) = effort {
                             // In a narrow sidebar, just the level.
                             let long = format!("{effort} effort");
@@ -1870,7 +1965,7 @@ impl App {
                         let from = if tab.all_prompts { 0 } else { total.saturating_sub(TREE_LATEST) };
                         if from > 0 {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(width, s(18.0)), Sense::click());
-                            let color = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                            let color = if resp.hovered() { theme::text() } else { theme::muted() };
                             ui.painter().text(
                                 r.left_center() + Vec2::new(s(34.0), 0.0),
                                 Align2::LEFT_CENTER,
@@ -1886,15 +1981,15 @@ impl App {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(width, s(19.0)), Sense::click());
                             let painter = ui.painter();
                             if resp.hovered() {
-                                painter.rect_filled(r, 4.0, theme::SIDEBAR_HOVER);
+                                painter.rect_filled(r, 4.0, theme::sidebar_hover());
                             }
                             // Tree guide under the status icon.
                             let x = r.left() + s(22.0);
                             let last = k + 1 == total;
                             let bottom = if last { r.center().y } else { r.bottom() };
-                            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, bottom)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
-                            painter.line_segment([Pos2::new(x, r.center().y), Pos2::new(x + s(6.0), r.center().y)], Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
-                            let color = if resp.hovered() { theme::TEXT } else { Color32::from_gray(0x9a) };
+                            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, bottom)], Stroke::new(1.0, theme::sidebar_active()));
+                            painter.line_segment([Pos2::new(x, r.center().y), Pos2::new(x + s(6.0), r.center().y)], Stroke::new(1.0, theme::sidebar_active()));
+                            let color = if resp.hovered() { theme::text() } else { theme::soft() };
                             let first_line = prompt.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                             let mut job = egui::text::LayoutJob::single_section(
                                 first_line.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -1952,11 +2047,11 @@ impl App {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
                         let painter = ui.painter();
                         if resp.hovered() {
-                            painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                            painter.rect_filled(rect, 4.0, theme::sidebar_hover());
                         }
                         draw_disclosure(painter, rect.left_center() + Vec2::new(s(22.0), 0.0), show_idle, z);
                         let n = idle.len();
-                        let color = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+                        let color = if resp.hovered() { theme::text() } else { theme::muted() };
                         let mut job = egui::text::LayoutJob::single_section(
                             format!("{n} {} with no tabs", if n == 1 { "worktree" } else { "worktrees" }),
                             egui::TextFormat::simple(FontId::proportional(s(11.5)), color),
@@ -1974,15 +2069,15 @@ impl App {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
                     let painter = ui.painter();
                     if resp.hovered() {
-                        painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                        painter.rect_filled(rect, 4.0, theme::sidebar_hover());
                     }
                     let here = in_wt.iter().any(|id| self.active == Some(*id));
                     let color = if here {
-                        theme::TEXT
+                        theme::text()
                     } else if in_wt.is_empty() {
-                        theme::MUTED
+                        theme::muted()
                     } else {
-                        Color32::from_gray(0xa8)
+                        theme::soft()
                     };
                     draw_branch_icon(painter, rect.left_center() + Vec2::new(s(22.0), 0.0), z, color);
                     let name = wt.name();
@@ -1995,7 +2090,7 @@ impl App {
                     let mut job = egui::text::LayoutJob::default();
                     job.append(&name, 0.0, egui::TextFormat::simple(FontId::proportional(s(12.0)), color));
                     if let Some(branch) = &branch {
-                        job.append(branch, s(6.0), egui::TextFormat::simple(FontId::proportional(s(10.5)), theme::MUTED));
+                        job.append(branch, s(6.0), egui::TextFormat::simple(FontId::proportional(s(10.5)), theme::muted()));
                     }
                     job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(34.0) - 8.0);
                     let galley = painter.layout_job(job);
@@ -2122,7 +2217,7 @@ impl App {
         self.update_notice(ui);
         let version = ui
             .add(
-                egui::Label::new(egui::RichText::new(intro::version_label()).small().color(theme::MUTED))
+                egui::Label::new(egui::RichText::new(intro::version_label()).small().color(theme::muted()))
                     .sense(Sense::click()),
             )
             .on_hover_text("An early build, so expect rough edges.\nBug reports: github.com/wayjake/huckit/issues\nRight-click for updates.");
@@ -2224,19 +2319,19 @@ impl App {
 
         // A rule between the folder tree and the panel.
         let top = ui.cursor().top();
-        painter.hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme::SIDEBAR_ACTIVE));
+        painter.hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme::sidebar_active()));
         ui.add_space(s(4.0));
 
         // A Claude typed at the prompt can't report until our hooks are in
         // Claude's own settings. Offer to put them there, once.
         let mut hooks_answer: Option<bool> = None;
         if !self.user_hooks && !self.user_hooks_declined && self.unreported_claude().is_some() {
-            egui::Frame::new().fill(theme::SIDEBAR_ACTIVE).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            egui::Frame::new().fill(theme::sidebar_active()).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new("A Claude you start by typing claude can't show its status here.")
                         .size(s(11.5))
-                        .color(theme::TEXT),
+                        .color(theme::text()),
                 );
                 ui.add_space(s(4.0));
                 ui.horizontal_wrapped(|ui| {
@@ -2260,7 +2355,7 @@ impl App {
         // Header: fold arrow, then the counts, lime while anything needs you.
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
         if resp.hovered() {
-            painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+            painter.rect_filled(rect, 4.0, theme::sidebar_hover());
         }
         draw_disclosure(&painter, rect.left_center() + Vec2::new(s(9.0), 0.0), !self.fleet_folded, z);
         let font = FontId::new(s(10.5), FontFamily::Name(render::BOLD_FAMILY.into()));
@@ -2269,21 +2364,21 @@ impl App {
             job.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
         };
         if waiting.is_empty() && running.is_empty() {
-            part(&mut job, "ALL QUIET", theme::MUTED);
+            part(&mut job, "ALL QUIET", theme::muted());
         } else {
             if !waiting.is_empty() {
-                part(&mut job, &format!("{} NEEDS YOU", waiting.len()), theme::LIME);
+                part(&mut job, &format!("{} NEEDS YOU", waiting.len()), theme::lime());
             }
             if !waiting.is_empty() && !running.is_empty() {
-                part(&mut job, "  ·  ", theme::MUTED);
+                part(&mut job, "  ·  ", theme::muted());
             }
             if !running.is_empty() {
-                part(&mut job, &format!("{} RUNNING", running.len()), Color32::from_gray(0xa8));
+                part(&mut job, &format!("{} RUNNING", running.len()), theme::soft());
             }
         }
         job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(24.0));
         let galley = painter.layout_job(job);
-        painter.galley(Pos2::new(rect.left() + s(20.0), rect.center().y - galley.size().y / 2.0), galley, theme::MUTED);
+        painter.galley(Pos2::new(rect.left() + s(20.0), rect.center().y - galley.size().y / 2.0), galley, theme::muted());
         if resp.on_hover_text(if self.fleet_folded { "Show the sessions" } else { "Fold this panel" }).clicked() {
             fold = true;
         }
@@ -2297,7 +2392,7 @@ impl App {
                 if n == MAX_ROWS {
                     let left = waiting.len() + running.len() - MAX_ROWS;
                     let r = ui.add(
-                        egui::Label::new(egui::RichText::new(format!("   {left} more  ⌘B")).size(s(10.5)).color(theme::MUTED))
+                        egui::Label::new(egui::RichText::new(format!("   {left} more  ⌘B")).size(s(10.5)).color(theme::muted()))
                             .sense(Sense::click()),
                     );
                     more = r.clicked();
@@ -2305,14 +2400,14 @@ impl App {
                 }
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(22.0)), Sense::click());
                 if self.active == Some(item.id) {
-                    painter.rect_filled(rect, 4.0, theme::SIDEBAR_ACTIVE);
+                    painter.rect_filled(rect, 4.0, theme::sidebar_active());
                 } else if resp.hovered() {
-                    painter.rect_filled(rect, 4.0, theme::SIDEBAR_HOVER);
+                    painter.rect_filled(rect, 4.0, theme::sidebar_hover());
                 }
                 // NEEDS YOU is filled lime; RUNNING is lime on a faint tint.
                 let pill = Rect::from_min_size(Pos2::new(rect.left() + s(4.0), rect.center().y - s(7.5)), Vec2::new(pill_w, s(15.0)));
                 let (fill, ink, word) =
-                    if needs { (theme::LIME, theme::INK, "NEEDS YOU") } else { (theme::LIME.gamma_multiply(0.12), theme::LIME, "RUNNING") };
+                    if needs { (theme::LIME, theme::INK, "NEEDS YOU") } else { (theme::lime().gamma_multiply(0.12), theme::lime(), "RUNNING") };
                 painter.rect_filled(pill, 3.0, fill);
                 painter.text(pill.center(), Align2::CENTER_CENTER, word, pill_font.clone(), ink);
 
@@ -2323,7 +2418,7 @@ impl App {
                     _ => None,
                 };
                 let mut right = s(6.0);
-                for (text, color) in [(time, theme::MUTED), (tag, Color32::from_gray(0x55))] {
+                for (text, color) in [(time, theme::muted()), (tag, theme::muted())] {
                     let Some(text) = text else { continue };
                     let g = painter.layout_no_wrap(text, FontId::proportional(s(10.5)), color);
                     // A tag gives way before the name does.
@@ -2333,7 +2428,7 @@ impl App {
                     painter.galley(Pos2::new(rect.right() - right - g.size().x, rect.center().y - g.size().y / 2.0), g.clone(), color);
                     right += g.size().x + s(5.0);
                 }
-                let name_color = if self.active == Some(item.id) { theme::TEXT } else { Color32::from_gray(0xc0) };
+                let name_color = if self.active == Some(item.id) { theme::text() } else { theme::soft() };
                 // The folder follows the name when both fit; otherwise the
                 // name gets the room.
                 let x = pill.right() + s(7.0);
@@ -2342,7 +2437,7 @@ impl App {
                     let mut job = egui::text::LayoutJob::default();
                     job.append(&item.label, 0.0, egui::TextFormat::simple(FontId::proportional(s(12.0)), name_color));
                     if folder {
-                        job.append(&format!("  {}", item.folder), 0.0, egui::TextFormat::simple(FontId::proportional(s(10.5)), theme::MUTED));
+                        job.append(&format!("  {}", item.folder), 0.0, egui::TextFormat::simple(FontId::proportional(s(10.5)), theme::muted()));
                     }
                     job.wrap = egui::text::TextWrapping::truncate_at_width(room);
                     painter.layout_job(job)
@@ -2420,12 +2515,12 @@ impl App {
         };
 
         egui::Frame::new()
-            .fill(theme::SIDEBAR_ACTIVE)
+            .fill(theme::sidebar_active())
             .corner_radius(6)
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let title = egui::Label::new(egui::RichText::new(title).size(12.0 * self.sidebar_zoom).color(theme::TEXT)).wrap();
+                let title = egui::Label::new(egui::RichText::new(title).size(12.0 * self.sidebar_zoom).color(theme::text())).wrap();
                 if matches!(phase, Phase::Downloading(_)) {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(11.0));
@@ -2436,7 +2531,7 @@ impl App {
                     ui.add(title);
                 }
                 if let Some(detail) = detail {
-                    let color = if matches!(phase, Phase::Failed { .. }) { theme::NEEDS_INPUT } else { theme::BUSY };
+                    let color = if matches!(phase, Phase::Failed { .. }) { theme::needs_input() } else { theme::busy() };
                     ui.label(egui::RichText::new(detail).size(11.0 * self.sidebar_zoom).color(color));
                 }
                 // A download in progress needs nothing from you.
@@ -2459,7 +2554,7 @@ impl App {
                     match &phase {
                         Phase::Ready(_) => {
                             let label = if self.confirm_restart && busy > 0 { "Restart anyway" } else { "Restart now" };
-                            let button = egui::Button::new(egui::RichText::new(label).color(theme::SIDEBAR_BG)).small().fill(theme::CLAUDE);
+                            let button = egui::Button::new(egui::RichText::new(label).color(theme::sidebar_bg())).small().fill(theme::claude());
                             let resp = ui.add(button).on_hover_text("Restart into the new version now. Your tabs and Claude sessions come back.");
                             if resp.clicked() {
                                 if busy > 0 && !self.confirm_restart {
@@ -2475,7 +2570,7 @@ impl App {
                         Phase::Available(_) => match update::installable_bundle() {
                             Ok(_) => {
                                 let label = if self.confirm_restart && busy > 0 { "Restart anyway" } else { "Update and restart" };
-                                let button = egui::Button::new(egui::RichText::new(label).color(theme::SIDEBAR_BG)).small().fill(theme::CLAUDE);
+                                let button = egui::Button::new(egui::RichText::new(label).color(theme::sidebar_bg())).small().fill(theme::claude());
                                 let resp = ui.add(button).on_hover_text("Download it, then restart into it. Your tabs and Claude sessions come back.");
                                 if resp.clicked() {
                                     if busy > 0 && !self.confirm_restart {
@@ -2730,8 +2825,8 @@ impl App {
         let inherited = |p: &prompts::Prompt| is_inherited(p, forked_at.as_deref());
         let count = log.map_or(0, |l| l.prompts.len());
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("You asked").strong().color(theme::TEXT));
-            ui.label(egui::RichText::new(count.to_string()).color(theme::MUTED));
+            ui.label(egui::RichText::new("You asked").strong().color(theme::text()));
+            ui.label(egui::RichText::new(count.to_string()).color(theme::muted()));
         });
         ui.add_space(6.0);
 
@@ -2740,11 +2835,11 @@ impl App {
                 Some(t) if t.is_claude() => "Nothing yet.",
                 _ => "This tab isn't running Claude.",
             };
-            ui.label(egui::RichText::new(why).color(theme::MUTED));
+            ui.label(egui::RichText::new(why).color(theme::muted()));
             return;
         };
         if log.prompts.is_empty() {
-            ui.label(egui::RichText::new("Nothing yet.").color(theme::MUTED));
+            ui.label(egui::RichText::new("Nothing yet.").color(theme::muted()));
             return;
         }
 
@@ -2753,7 +2848,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let last_inherited = log.prompts.iter().rposition(&inherited);
             for (i, prompt) in log.prompts.iter().enumerate() {
-                let color = if inherited(prompt) { theme::MUTED } else { theme::TEXT };
+                let color = if inherited(prompt) { theme::muted() } else { theme::text() };
                 let shown = truncate(&prompt.text, 600);
                 let resp = egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(8, 6))
@@ -2761,10 +2856,10 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("{}", i + 1)).color(theme::MUTED).small());
+                            ui.label(egui::RichText::new(format!("{}", i + 1)).color(theme::muted()).small());
                             if let Some(time) = prompt.timestamp.as_deref().and_then(prompts::format_time) {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(time).color(theme::MUTED).small());
+                                    ui.label(egui::RichText::new(time).color(theme::muted()).small());
                                 });
                             }
                         });
@@ -2773,7 +2868,7 @@ impl App {
                     .response
                     .interact(Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(1.0, theme::SIDEBAR_ACTIVE), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(1.0, theme::sidebar_active()), egui::StrokeKind::Inside);
                 }
                 let resp = resp.on_hover_text("Click to jump there  ·  right-click to copy");
                 if resp.clicked() {
@@ -2786,7 +2881,7 @@ impl App {
                 });
                 if Some(i) == last_inherited && i + 1 < log.prompts.len() {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("↳ forked here").color(theme::CLAUDE).small());
+                        ui.label(egui::RichText::new("↳ forked here").color(theme::claude()).small());
                     });
                 }
             }
@@ -2826,10 +2921,10 @@ impl App {
             .on_hover_text("Overview  ⌘B");
         for (hit, r) in [(&help_hit, help_rect), (&prefs_hit, prefs_rect), (&overview_hit, overview_rect)] {
             if hit.hovered() {
-                ui.painter().rect_filled(r, 5.0, theme::SIDEBAR_HOVER);
+                ui.painter().rect_filled(r, 5.0, theme::sidebar_hover());
             }
         }
-        let color = |hit: &egui::Response| if hit.hovered() { theme::TEXT } else { theme::MUTED };
+        let color = |hit: &egui::Response| if hit.hovered() { theme::text() } else { theme::muted() };
         help::draw_help_icon(ui.painter(), help_rect.center(), color(&help_hit));
         help::draw_prefs_icon(ui.painter(), prefs_rect.center(), color(&prefs_hit));
         overview::draw_icon(ui.painter(), overview_rect.center(), color(&overview_hit));
@@ -2863,7 +2958,7 @@ impl App {
             Align2::LEFT_CENTER,
             truncate(&text, 140),
             FontId::proportional(12.0),
-            theme::MUTED,
+            theme::muted(),
         );
     }
 
@@ -2875,9 +2970,15 @@ impl App {
         let mut hit = rect;
         hit.min.x += ui.style().interaction.resize_grab_radius_side;
         let resp = ui.interact(hit, id, Sense::click_and_drag());
-        // A dialog's text field has the keyboard while it's open.
+        // A dialog has the keyboard while it's open, through its text field
+        // or its own keys. Preferences is all controls, so there the terminal
+        // lets go and Tab moves between them (the terminal keeps Tab for the
+        // shell). Through memory: the response reports no focus while the
+        // window isn't focused.
         if self.dialog.is_none() {
             resp.request_focus();
+        } else if matches!(self.dialog, Some(Dialog::Prefs)) {
+            ui.memory_mut(|m| m.surrender_focus(id));
         }
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -2886,7 +2987,7 @@ impl App {
             )
         });
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::rgb(theme::BG));
+        painter.rect_filled(rect, 0.0, theme::rgb(theme::bg()));
 
         let metrics = match &self.metrics {
             Some(m) => m.clone(),
@@ -2908,7 +3009,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 "⌘T new shell    ⌘N new tab in…    ⌘E new Claude    ⌘O edit files",
                 FontId::proportional(14.0),
-                theme::MUTED,
+                theme::muted(),
             );
             return;
         };
@@ -3076,7 +3177,7 @@ impl App {
                         Pos2::new(rect.min.x, top),
                         Vec2::new(rect.width(), metrics.cell_h),
                     );
-                    let [r, g, b, _] = theme::CLAUDE.to_array();
+                    let [r, g, b, _] = theme::claude().to_array();
                     painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(r, g, b, (60.0 * fade) as u8));
                     painter.rect_filled(
                         Rect::from_min_size(band.min, Vec2::new(3.0, band.height())),
@@ -3095,7 +3196,7 @@ impl App {
                 let h = (rect.height() * rows as f32 / total as f32).max(20.0);
                 let top = rect.min.y + (rect.height() - h) * (1.0 - offset as f32 / history as f32);
                 let bar = Rect::from_min_size(Pos2::new(rect.max.x - 5.0, top), Vec2::new(3.0, h));
-                painter.rect_filled(bar, 2.0, Color32::from_white_alpha(60));
+                painter.rect_filled(bar, 2.0, theme::scrollbar());
             }
         }
 
@@ -3116,11 +3217,11 @@ impl App {
         }
         let painter = ui.painter();
         let font = FontId::proportional(13.0);
-        let galley = painter.layout_no_wrap(message.clone(), font, theme::TEXT);
+        let galley = painter.layout_no_wrap(message.clone(), font, theme::text());
         let size = galley.size() + Vec2::new(24.0, 14.0);
         let rect = Rect::from_center_size(Pos2::new(area.center().x, area.max.y - 40.0), size);
-        painter.rect(rect, 6.0, theme::SIDEBAR_ACTIVE, Stroke::new(1.0, theme::MUTED), egui::StrokeKind::Inside);
-        painter.galley(rect.min + Vec2::new(12.0, 7.0), galley, theme::TEXT);
+        painter.rect(rect, 6.0, theme::sidebar_active(), Stroke::new(1.0, theme::muted()), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(12.0, 7.0), galley, theme::text());
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
@@ -3148,6 +3249,8 @@ impl eframe::App for App {
         }
         self.step_seek(ctx);
         self.overview_when_idle(ctx);
+        self.update_caps_esc(ctx);
+        self.apply_appearance(ctx);
         let auto = self.check_updates && Updater::auto_checks_apply();
         for event in self.updater.tick(auto) {
             match event {
@@ -3220,14 +3323,14 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(self.sidebar_width)
             .size_range(SIDEBAR_MIN..=SIDEBAR_MAX)
-            .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(8, 6)))
+            .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(8, 6)))
             .show(ui, |ui| {
                 scale_style(ui, self.sidebar_zoom);
                 egui::Panel::bottom("sidebar-footer")
-                    .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(2, 6)))
+                    .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(2, 6)))
                     .show(ui, |ui| self.footer(ui));
                 egui::Panel::bottom("sidebar-fleet")
-                    .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(0, 0)))
+                    .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))
                     .show(ui, |ui| self.fleet(ui));
                 self.sidebar(ui);
             });
@@ -3243,7 +3346,7 @@ impl eframe::App for App {
             let panel = egui::Panel::right("prompts")
                 .resizable(false)
                 .exact_size(PROMPTS_WIDTH * self.prompts_zoom)
-                .frame(egui::Frame::new().fill(theme::SIDEBAR_BG).inner_margin(egui::Margin::symmetric(10, 6)))
+                .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(10, 6)))
                 .show(ui, |ui| {
                     scale_style(ui, self.prompts_zoom);
                     self.prompts_panel(ui);
@@ -3253,7 +3356,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let full = ui.max_rect();
-            ui.painter().rect_filled(full, 0.0, theme::rgb(theme::BG));
+            ui.painter().rect_filled(full, 0.0, theme::rgb(theme::bg()));
             let header = Rect::from_min_size(full.min, Vec2::new(full.width(), HEADER_HEIGHT));
             let body = Rect::from_min_max(Pos2::new(full.min.x, header.max.y), full.max);
             self.header(ui, header);
@@ -3278,6 +3381,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.caps_esc.stop();
         self.poll();
         self.save();
         // A downloaded update goes in now, for the next launch.
@@ -3288,7 +3392,7 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let [r, g, b] = theme::BG;
+        let [r, g, b] = theme::bg();
         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
     }
 }
@@ -3315,7 +3419,7 @@ fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool, zoom: f32) {
     } else {
         vec![c + Vec2::new(-2.0, -3.5) * zoom, c + Vec2::new(2.5, 0.0) * zoom, c + Vec2::new(-2.0, 3.5) * zoom]
     };
-    painter.add(egui::Shape::convex_polygon(points, theme::MUTED, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(points, theme::muted(), Stroke::NONE));
 }
 
 /// A git branch: a trunk, and a branch curving off it to the right.
@@ -3334,20 +3438,20 @@ fn draw_branch_icon(painter: &egui::Painter, c: Pos2, zoom: f32, color: Color32)
 fn status_icon(tab: &Tab, now: f64) -> (String, Color32) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     if tab.editor_running {
-        return ("✎".into(), theme::TEXT);
+        return ("✎".into(), theme::text());
     }
     if !tab.is_claude() {
-        return ("$".into(), theme::MUTED);
+        return ("$".into(), theme::muted());
     }
     match tab.status {
-        _ if !tab.claude_running && tab.kind == TabKind::Shell => ("✻".into(), theme::MUTED),
-        Some(AgentStatus::Busy) => (SPINNER[(now * 10.0) as usize % SPINNER.len()].into(), theme::BUSY),
+        _ if !tab.claude_running && tab.kind == TabKind::Shell => ("✻".into(), theme::muted()),
+        Some(AgentStatus::Busy) => (SPINNER[(now * 10.0) as usize % SPINNER.len()].into(), theme::busy()),
         // Its turn ended, but work it started is still going: a slower, dimmer spinner.
-        _ if tab.backgrounded() => (SPINNER[(now * 4.0) as usize % SPINNER.len()].into(), theme::BUSY.gamma_multiply(0.55)),
-        Some(AgentStatus::NeedsInput) => ("◆".into(), theme::NEEDS_INPUT),
-        Some(AgentStatus::Done) if tab.unseen => ("✓".into(), theme::DONE),
-        Some(AgentStatus::Ended) => ("✻".into(), theme::MUTED),
-        _ => ("✻".into(), theme::CLAUDE),
+        _ if tab.backgrounded() => (SPINNER[(now * 4.0) as usize % SPINNER.len()].into(), theme::busy().gamma_multiply(0.55)),
+        Some(AgentStatus::NeedsInput) => ("◆".into(), theme::needs_input()),
+        Some(AgentStatus::Done) if tab.unseen => ("✓".into(), theme::done()),
+        Some(AgentStatus::Ended) => ("✻".into(), theme::muted()),
+        _ => ("✻".into(), theme::claude()),
     }
 }
 
@@ -3381,7 +3485,7 @@ fn draw_link_hover(
     area: Rect,
 ) {
     let ok = links::openable(&link.uri);
-    let color = if ok { theme::rgb(theme::palette(12)) } else { theme::MUTED };
+    let color = if ok { theme::rgb(theme::palette(12)) } else { theme::muted() };
     for (line, cols) in &link.spans {
         let row = line.0 + display_offset;
         if !(0..rows as i32).contains(&row) {
@@ -3397,15 +3501,15 @@ fn draw_link_hover(
     }
 
     let text = if ok { link.uri.clone() } else { format!("{}   (this kind of link doesn't open)", link.uri) };
-    let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(FontId::proportional(11.5), theme::TEXT));
+    let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(FontId::proportional(11.5), theme::text()));
     job.wrap = egui::text::TextWrapping::truncate_at_width(area.width() - 40.0);
     let galley = painter.layout_job(job);
     let bubble = Rect::from_min_size(
         Pos2::new(area.left() + 8.0, area.bottom() - galley.size().y - 18.0),
         galley.size() + Vec2::new(16.0, 8.0),
     );
-    painter.rect(bubble, 5.0, theme::SIDEBAR_BG, Stroke::new(1.0, theme::SIDEBAR_ACTIVE), egui::StrokeKind::Inside);
-    painter.galley(bubble.min + Vec2::new(8.0, 4.0), galley, theme::TEXT);
+    painter.rect(bubble, 5.0, theme::sidebar_bg(), Stroke::new(1.0, theme::sidebar_active()), egui::StrokeKind::Inside);
+    painter.galley(bubble.min + Vec2::new(8.0, 4.0), galley, theme::text());
 }
 
 fn open_url(url: &str) {
@@ -3429,18 +3533,18 @@ fn draw_badge(painter: &egui::Painter, left: Pos2, text: &str, color: Color32, z
 /// Effort levels shade from muted (low) to warm (max).
 fn effort_color(effort: &str) -> Color32 {
     match effort {
-        "low" => theme::MUTED,
-        "medium" => Color32::from_rgb(0x8f, 0xa8, 0xc8),
-        "high" => theme::BUSY,
-        _ => theme::NEEDS_INPUT,
+        "low" => theme::soft(),
+        "medium" => theme::info(),
+        "high" => theme::busy(),
+        _ => theme::needs_input(),
     }
 }
 
 fn unseen_color(tab: &Tab) -> Color32 {
     match tab.status {
-        Some(AgentStatus::NeedsInput) => theme::NEEDS_INPUT,
-        Some(AgentStatus::Done) => theme::DONE,
-        _ => theme::BUSY,
+        Some(AgentStatus::NeedsInput) => theme::needs_input(),
+        Some(AgentStatus::Done) => theme::done(),
+        _ => theme::busy(),
     }
 }
 
@@ -3554,9 +3658,23 @@ fn scale_style(ui: &mut egui::Ui, zoom: f32) {
 fn setup_style(ctx: &egui::Context) {
     // ⌘= / ⌘- / ⌘0 size each pane on its own (App::zoom), not egui's zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    ctx.set_visuals(egui::Visuals::dark());
-    ctx.global_style_mut(|style| {
-        style.visuals.panel_fill = theme::rgb(theme::BG);
-        style.interaction.selectable_labels = false;
-    });
+    // Both styles: egui switches between them as the appearance changes.
+    for (t, visuals) in [(egui::Theme::Dark, egui::Visuals::dark()), (egui::Theme::Light, egui::Visuals::light())] {
+        ctx.set_visuals_of(t, visuals);
+        ctx.style_mut_of(t, |style| {
+            let light = t == egui::Theme::Light;
+            style.visuals.panel_fill = theme::rgb(theme::terminal_bg(light));
+            // egui draws idle checkboxes, radio buttons and buttons with no
+            // outline, at about 1.2:1 against our dialogs. An outline at 3:1
+            // makes them findable (WCAG 1.4.11).
+            style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::border_of(light));
+            style.interaction.selectable_labels = false;
+            // `.small()` text: hints, version lines, small buttons. egui's 9
+            // points is below the 11 Apple gives as the smallest readable
+            // size, so 12, like the help text in Preferences.
+            if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+                font.size = 12.0;
+            }
+        });
+    }
 }

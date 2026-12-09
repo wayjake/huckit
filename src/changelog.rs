@@ -3,7 +3,7 @@
 //! entry for that version, and ← → step through the older ones. Help and the
 //! version label's menu open it too.
 
-use eframe::egui::{self, Color32, FontId, Key, Modifiers, RichText};
+use eframe::egui::{self, FontId, Key, Modifiers, RichText};
 
 use crate::dialog;
 use crate::theme;
@@ -108,7 +108,7 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
     let (close, outside) = dialog::modal(ctx, WIDTH, |ui| {
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("What's new").size(19.0).strong().color(theme::TEXT));
+            ui.label(RichText::new("What's new").size(19.0).strong().color(theme::text()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(RichText::new("Done").strong())).clicked() {
                     close = true;
@@ -123,7 +123,7 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
         if entry.version == crate::update::VERSION {
             title.push_str("  ·  this version");
         }
-        ui.label(RichText::new(title).size(13.0).color(theme::MUTED));
+        ui.label(RichText::new(title).size(13.0).color(theme::muted()));
         ui.add_space(6.0);
         ui.separator();
         let height = (screen.height() * 0.55).min(480.0).min(screen.height() - 230.0).max(60.0);
@@ -133,12 +133,12 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
                 match block {
                     // The entry's first line says what the release is about.
                     Block::Para(text) if i == 0 => {
-                        ui.add(egui::Label::new(RichText::new(text).size(15.5).color(theme::TEXT)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).size(15.5).color(theme::text())).wrap());
                         ui.add_space(10.0);
                     }
                     Block::Heading(text) => {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(text).size(14.5).strong().color(theme::TEXT));
+                        ui.label(RichText::new(text).size(14.5).strong().color(theme::text()));
                         ui.add_space(2.0);
                     }
                     Block::Para(text) => {
@@ -148,7 +148,7 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
                     Block::Point(text) => {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(RichText::new("•").size(13.5).color(theme::CLAUDE));
+                            ui.label(RichText::new("•").size(13.5).color(theme::claude()));
                             ui.add(egui::Label::new(rich(ui, text)).wrap());
                         });
                         ui.add_space(6.0);
@@ -178,11 +178,11 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
                 *at -= 1;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{} of {}", *at + 1, entries.len())).small().color(theme::MUTED));
+                ui.label(RichText::new(format!("{} of {}", *at + 1, entries.len())).small().color(theme::muted()));
             });
         });
         ui.add_space(2.0);
-        ui.label(RichText::new("← → for older and newer · Esc to close").small().color(theme::MUTED));
+        ui.label(RichText::new("← → for older and newer · Esc to close").small().color(theme::muted()));
         close
     });
     if close || outside || escape || enter {
@@ -196,12 +196,12 @@ pub fn show(ctx: &egui::Context, entries: &[Entry], at: &mut usize) -> Outcome {
 fn rich(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
     let size = 13.5;
     // The interface font has no bold, so bold is the brighter text.
-    let plain = egui::TextFormat::simple(FontId::proportional(size), Color32::from_gray(0xb4));
-    let strong = egui::TextFormat::simple(FontId::proportional(size), Color32::WHITE);
+    let plain = egui::TextFormat::simple(FontId::proportional(size), theme::soft());
+    let strong = egui::TextFormat::simple(FontId::proportional(size), theme::strong());
     let code = egui::TextFormat {
         font_id: FontId::monospace(size - 1.0),
-        color: Color32::from_gray(0xe0),
-        background: theme::SIDEBAR_ACTIVE,
+        color: theme::text(),
+        background: theme::sidebar_active(),
         ..Default::default()
     };
     let mut job = egui::text::LayoutJob { wrap: egui::text::TextWrapping { max_width: ui.available_width(), ..Default::default() }, ..Default::default() };
