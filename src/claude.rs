@@ -270,15 +270,22 @@ pub struct HookState {
     pub activity: Option<Activity>,
     /// What's still running in the background since the turn ended.
     pub background: Vec<Activity>,
+    /// When that turn ended: the Stop the background list came from.
+    pub stopped_at: Option<SystemTime>,
     pub changed_at: SystemTime,
 }
 
 /// Something Claude is doing: a short `kind` for the sidebar ("bash",
 /// "agent", "loop") and what exactly, for its tooltip.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Activity {
     pub kind: String,
     pub detail: Option<String>,
+    /// A background task's id, which its end notification names.
+    pub task_id: Option<String>,
+    /// The URL a background task is about, such as the artifact a monitor
+    /// watches. That watch's end notification names the URL, not the id.
+    pub url: Option<String>,
 }
 
 impl Activity {
@@ -306,9 +313,9 @@ impl Activity {
             "WebFetch" => ("web", field("url")),
             "WebSearch" => ("web", field("query")),
             n if n.starts_with("mcp__") => ("mcp", Some(n.trim_start_matches("mcp__").replace("__", " · "))),
-            n => return Some(Activity { kind: n.to_lowercase(), detail: None }),
+            n => return Some(Activity { kind: n.to_lowercase(), ..Default::default() }),
         };
-        Some(Activity { kind: kind.into(), detail })
+        Some(Activity { kind: kind.into(), detail, ..Default::default() })
     }
 
     /// The running `background_tasks` and the `session_crons` of a Stop
@@ -328,7 +335,9 @@ impl Activity {
                 (Some(who), Some(what)) => Some(format!("{who}: {what}")),
                 (who, what) => what.or(who),
             };
-            Activity { kind, detail }
+            let task_id = t.get("id").and_then(Value::as_str).map(str::to_string);
+            let url = t.get("description").and_then(Value::as_str).and_then(crate::prompts::first_url);
+            Activity { kind, detail, task_id, url }
         });
         let crons = list("session_crons").into_iter().map(|c| {
             let recurring = c.get("recurring").and_then(Value::as_bool).unwrap_or(false);
@@ -336,7 +345,7 @@ impl Activity {
                 (Some(prompt), Some(when)) => Some(format!("{prompt} ({when})")),
                 (prompt, when) => prompt.or(when),
             };
-            Activity { kind: if recurring { "loop" } else { "wakeup" }.into(), detail }
+            Activity { kind: if recurring { "loop" } else { "wakeup" }.into(), detail, ..Default::default() }
         });
         tasks.chain(crons).collect()
     }
@@ -372,10 +381,20 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
     let turn_over = stop.is_some_and(|(_, _, _, at)| {
         events.iter().all(|(_, _, s, other)| *s != AgentStatus::Busy || other <= at)
     });
+    // A Claude started since that Stop (resumed, or /clear) didn't inherit
+    // its tasks; they ended with the old process. Compacting keeps them.
+    let restarted = stop.is_some_and(|(_, _, _, stop_at)| {
+        events.iter().any(|(e, path, _, at)| {
+            *e == "SessionStart" && at > stop_at && read(path).get("source").and_then(Value::as_str) != Some("compact")
+        })
+    });
     let background = match stop {
-        Some((_, stop_path, ..)) if turn_over && status != AgentStatus::Ended => Activity::background(&read(stop_path)),
+        Some((_, stop_path, ..)) if turn_over && !restarted && status != AgentStatus::Ended => {
+            Activity::background(&read(stop_path))
+        }
         _ => Vec::new(),
     };
+    let stopped_at = stop.map(|(.., at)| *at);
 
     Some(HookState {
         status,
@@ -386,6 +405,7 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         cwd: text("cwd").map(PathBuf::from),
         activity,
         background,
+        stopped_at,
         changed_at,
     })
 }
@@ -597,7 +617,7 @@ mod tests {
         .unwrap();
         let state = read_hook_state(&dir, "t").unwrap();
         assert_eq!(state.status, AgentStatus::Busy);
-        assert_eq!(state.activity, Some(Activity { kind: "bash".into(), detail: Some("Run the tests".into()) }));
+        assert_eq!(state.activity, Some(Activity { kind: "bash".into(), detail: Some("Run the tests".into()), ..Default::default() }));
         assert!(state.background.is_empty());
 
         wait();
@@ -617,12 +637,21 @@ mod tests {
         assert_eq!(kinds, ["agent", "monitor", "loop"]);
         assert_eq!(state.background[0].detail.as_deref(), Some("claude-code-guide: Check hooks"));
         assert_eq!(state.background[2].detail.as_deref(), Some("/babysit (*/5 * * * *)"));
+        assert_eq!(state.background[0].task_id.as_deref(), Some("a"));
 
         // Still listed when Claude later says it's idle...
         wait();
         std::fs::write(dir.join("t.Notification.json"), r#"{"message":"Claude is waiting for your input"}"#).unwrap();
         assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
-        // ...but not once a new turn starts.
+        // ...or after compacting...
+        wait();
+        std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"compact"}"#).unwrap();
+        assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
+        // ...but not in a Claude resumed since, whose tasks died with the old one...
+        wait();
+        std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"resume"}"#).unwrap();
+        assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
+        // ...nor once a new turn starts.
         wait();
         std::fs::write(dir.join("t.UserPromptSubmit.json"), "{}").unwrap();
         assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
