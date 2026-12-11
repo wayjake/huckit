@@ -176,6 +176,11 @@ fn basics(ui: &mut egui::Ui) {
          change. The tree lists only changed files until you click changed above it or press ⌘L. Right-click a worktree to open a tab there or to remove it. Removing asks first, and keeps \
          a branch whose commits aren't merged.",
     );
+    para(
+        ui,
+        "When a repo has edits that aren't committed yet, its row shows how many lines they add and remove \
+         (+12 −3). Click that to see them in the editor, the same way. Untracked files aren't counted.",
+    );
     section(ui, "What the sidebar icons mean");
     let spinner = "⠋";
     keys(

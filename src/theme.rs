@@ -37,6 +37,8 @@ struct Palette {
     busy: Color32,
     done: Color32,
     needs_input: Color32,
+    /// Lines taken out, beside `done` for lines added (a repo's diff badge).
+    removed: Color32,
     /// Cool blue, between muted and busy (the effort scale).
     info: Color32,
     /// The brand green as text: the fleet panel's header and RUNNING pills.
@@ -83,6 +85,7 @@ const DARK: Palette = Palette {
     busy: Color32::from_rgb(0xe5, 0xc0, 0x7b),
     done: Color32::from_rgb(0x98, 0xc3, 0x79),
     needs_input: Color32::from_rgb(0xff, 0x8f, 0x5a),
+    removed: Color32::from_rgb(0xe0, 0x6c, 0x75),
     info: Color32::from_rgb(0x8f, 0xa8, 0xc8),
     lime: LIME,
     backdrop: Color32::from_black_alpha(150),
@@ -125,6 +128,7 @@ const LIGHT: Palette = Palette {
     busy: Color32::from_rgb(0x73, 0x4d, 0x00),
     done: Color32::from_rgb(0x2e, 0x6e, 0x22),
     needs_input: Color32::from_rgb(0x94, 0x30, 0x06),
+    removed: Color32::from_rgb(0xb4, 0x18, 0x35),
     info: Color32::from_rgb(0x34, 0x55, 0x7f),
     lime: Color32::from_rgb(0x3f, 0x57, 0x00),
     backdrop: Color32::from_black_alpha(90),
@@ -200,6 +204,9 @@ pub fn done() -> Color32 {
 }
 pub fn needs_input() -> Color32 {
     p().needs_input
+}
+pub fn removed() -> Color32 {
+    p().removed
 }
 pub fn lime() -> Color32 {
     p().lime
@@ -292,6 +299,7 @@ mod tests {
                 ("busy", p.busy),
                 ("done", p.done),
                 ("needs_input", p.needs_input),
+                ("removed", p.removed),
                 ("info", p.info),
                 ("lime", p.lime),
                 ("fg", rgb(p.fg)),
@@ -309,8 +317,9 @@ mod tests {
                     failures.push(format!("{name}: border on {s} is {r:.2}:1"));
                 }
             }
-            // Keycaps and selected rows put text on the active fill.
-            for (t, fg) in [("text", p.text), ("muted", p.muted)] {
+            // Keycaps and selected rows put text on the active fill, and so
+            // does a hovered diff badge.
+            for (t, fg) in [("text", p.text), ("muted", p.muted), ("done", p.done), ("removed", p.removed)] {
                 let r = contrast(fg, p.sidebar_active);
                 if r < 4.5 {
                     failures.push(format!("{name}: {t} on active is {r:.2}:1"));

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,7 +36,7 @@ use crate::snapshot;
 use crate::state::{self, Appearance, Keymap, Saved, SavedTab};
 use crate::theme;
 use crate::update::{self, Phase, Updater};
-use crate::worktree::{self, Worktree};
+use crate::worktree::{self, DiffStat, Worktree};
 
 const SIDEBAR_WIDTH: f32 = 236.0;
 /// How far the sidebar can be dragged, margins included.
@@ -53,6 +54,8 @@ const POLL_EVERY: Duration = Duration::from_millis(400);
 const RECENT_MAX: usize = 30;
 /// How often each folder's list of git worktrees is read again.
 const WORKTREES_EVERY: Duration = Duration::from_secs(2);
+/// How often each repo's uncommitted changes are counted again.
+const DIFFS_EVERY: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
@@ -95,8 +98,8 @@ struct Tab {
     claude_seen: bool,
     /// Our own editor (`huckit edit`) is in the foreground, so ⌘ keys go to it.
     editor_running: bool,
-    /// The tab was opened to show a worktree's changes (`huckit edit --diff`).
-    review: bool,
+    /// The tab was opened to show changes (`huckit edit --diff`), and which.
+    review: Option<Review>,
     status: Option<AgentStatus>,
     status_at: Option<SystemTime>,
     status_message: Option<String>,
@@ -209,8 +212,18 @@ pub struct Start {
 enum Launch {
     Shell,
     Claude(ClaudeLaunch),
-    /// `review` shows what changed since the branch this one came from.
-    Editor { review: bool },
+    /// `review` marks changes, from the branch this one came from or from
+    /// the last commit.
+    Editor { review: Option<Review> },
+}
+
+/// Which changes an editor tab shows (`huckit edit --diff`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Review {
+    /// Since the branch it came from: a worktree's work.
+    Branch,
+    /// Since the last commit (`--diff=HEAD`): what isn't committed yet.
+    Uncommitted,
 }
 
 /// A question asked before something happens.
@@ -297,6 +310,12 @@ pub struct App {
     /// Each folder's linked git worktrees, listed under it in the sidebar.
     worktrees: HashMap<PathBuf, Vec<Worktree>>,
     last_worktree_scan: Instant,
+    /// Each repo folder's uncommitted changes, in its own checkout rather
+    /// than a worktree, for the badge on its row. Repos with none are left out.
+    diff_stats: HashMap<PathBuf, DiffStat>,
+    /// The thread counting them again, while it runs.
+    diff_scan: Option<Receiver<HashMap<PathBuf, DiffStat>>>,
+    last_diff_scan: Instant,
     /// The editor's keys. None until chosen in the intro.
     keymap: Option<Keymap>,
     /// The keymap picked on the intro's keymap card, saved when it closes.
@@ -421,6 +440,9 @@ impl App {
             recent_folders: Vec::new(),
             worktrees: HashMap::new(),
             last_worktree_scan: Instant::now() - WORKTREES_EVERY,
+            diff_stats: HashMap::new(),
+            diff_scan: None,
+            last_diff_scan: Instant::now() - DIFFS_EVERY,
             keymap: None,
             intro_pick: Keymap::Standard,
             last_input: Instant::now(),
@@ -491,7 +513,13 @@ impl App {
             let parent = tab.forked_from.clone().filter(|p| p != "latest" && has_transcript(p));
             let refork = tab.claude_session.as_deref().is_some_and(|id| !has_transcript(id)) && parent.is_some();
             let launch = match &tab.claude_session {
-                _ if tab.editor => Launch::Editor { review: tab.review },
+                _ if tab.editor => Launch::Editor {
+                    review: match (tab.review, tab.review_head) {
+                        (false, _) => None,
+                        (true, false) => Some(Review::Branch),
+                        (true, true) => Some(Review::Uncommitted),
+                    },
+                },
                 Some(id) if has_transcript(id) => Launch::Claude(ClaudeLaunch::Resume { session: id.clone() }),
                 // A fork nobody typed into yet has no transcript of its own.
                 // Fork the parent again.
@@ -537,7 +565,11 @@ impl App {
             // shell stays open with the error.
             Launch::Editor { review } => {
                 let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "huckit".into());
-                let diff = if *review { " --diff" } else { "" };
+                let diff = match review {
+                    None => "",
+                    Some(Review::Branch) => " --diff",
+                    Some(Review::Uncommitted) => " --diff=HEAD",
+                };
                 (TabKind::Editor, Some(format!("{} edit{diff} || exec \"$SHELL\" -l", claude::sh_quote(&exe))), None, None)
             }
             Launch::Claude(cl) => {
@@ -603,7 +635,10 @@ impl App {
             claude_running: kind == TabKind::Claude,
             claude_seen: false,
             editor_running: kind == TabKind::Editor,
-            review: matches!(launch, Launch::Editor { review: true }),
+            review: match launch {
+                Launch::Editor { review } => review,
+                _ => None,
+            },
             status: (kind == TabKind::Claude).then_some(AgentStatus::Idle),
             status_at: None,
             status_message: None,
@@ -726,7 +761,7 @@ impl App {
 
     fn new_editor(&mut self) {
         let cwd = self.current_cwd();
-        self.spawn(cwd, Launch::Editor { review: false });
+        self.spawn(cwd, Launch::Editor { review: None });
     }
 
     fn new_claude(&mut self) {
@@ -777,6 +812,46 @@ impl App {
     fn scan_worktrees(&mut self) {
         self.worktrees = self.folder_order.iter().map(|f| (f.clone(), worktree::list(f))).filter(|(_, w)| !w.is_empty()).collect();
         self.last_worktree_scan = Instant::now();
+    }
+
+    /// Counts each repo folder's uncommitted changes again, every
+    /// `DIFFS_EVERY`. git runs on a thread, since a big repo makes it slow,
+    /// and the counts from last time stay up until the new ones are in.
+    fn scan_diffs(&mut self) {
+        if let Some(rx) = &self.diff_scan {
+            match rx.try_recv() {
+                Ok(stats) => self.diff_stats = stats,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.diff_scan = None;
+        }
+        if self.last_diff_scan.elapsed() < DIFFS_EVERY {
+            return;
+        }
+        self.last_diff_scan = Instant::now();
+        // A folder whose `.git` is a folder is a repo's own checkout.
+        let repos: Vec<PathBuf> = self.folder_order.iter().filter(|f| f.join(".git").is_dir()).cloned().collect();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let stats = repos.into_iter().filter_map(|r| worktree::uncommitted(&r).map(|s| (r, s))).collect();
+            let _ = tx.send(stats);
+        });
+        self.diff_scan = Some(rx);
+    }
+
+    /// Shows the uncommitted changes in `repo`'s own checkout in the editor,
+    /// going back to the editor tab already showing them if there is one.
+    fn show_uncommitted(&mut self, repo: PathBuf) {
+        let open = self.tabs.iter().find(|t| {
+            t.group == repo && t.worktree.is_none() && t.editor_running && t.review == Some(Review::Uncommitted)
+        });
+        match open.map(|t| t.id) {
+            Some(id) => self.activate(id),
+            None => {
+                self.spawn(repo, Launch::Editor { review: Some(Review::Uncommitted) });
+            }
+        }
     }
 
     /// The worktrees listed under `folder`: git's, plus any a tab is in that
@@ -1405,6 +1480,7 @@ impl App {
         if regrouped || self.last_worktree_scan.elapsed() >= WORKTREES_EVERY {
             self.scan_worktrees();
         }
+        self.scan_diffs();
         if regrouped {
             self.cleanup_folders();
             if let Some(tab) = self.active_tab() {
@@ -1513,7 +1589,8 @@ impl App {
                 forked_at: t.forked_at.clone(),
                 expanded: t.expanded,
                 editor: t.editor_running,
-                review: t.editor_running && t.review,
+                review: t.editor_running && t.review.is_some(),
+                review_head: t.editor_running && t.review == Some(Review::Uncommitted),
                 name: t.name.clone(),
             })
             .collect();
@@ -1833,6 +1910,7 @@ impl App {
         let mut folder_clicked: Option<PathBuf> = None;
         let mut resume_in: Option<PathBuf> = None;
         let mut worktree_in: Option<PathBuf> = None;
+        let mut diff_open: Option<PathBuf> = None;
         let mut wt_open: Option<u64> = None;
         let mut wt_launch: Option<(PathBuf, Launch)> = None;
         let mut wt_remove: Option<(PathBuf, Worktree)> = None;
@@ -1861,12 +1939,45 @@ impl App {
                     painter.rect_filled(rect, 4.0, theme::sidebar_hover());
                 }
                 let name_color = if is_active_folder { theme::text() } else { theme::muted() };
-                // Stop short of the ⌘N shortcut (and the arrow after the name).
+                let is_repo = folder.join(".git").is_dir();
+                // Uncommitted changes in the repo's own checkout: +added −removed,
+                // just left of the ⌘N shortcut. Clicking it shows them.
+                let shortcut_room = if n < 9 { s(40.0) } else { 10.0 };
+                let stat = self.diff_stats.get(&folder).copied().filter(|_| is_repo);
+                let badge = stat.map(|stat| {
+                    let font = FontId::proportional(s(11.0));
+                    let added = painter.layout_no_wrap(format!("+{}", stat.added), font.clone(), theme::done());
+                    let removed = painter.layout_no_wrap(format!("−{}", stat.removed), font, theme::removed());
+                    let gap = s(4.0);
+                    let pad = s(5.0);
+                    let w = added.size().x + gap + removed.size().x + 2.0 * pad;
+                    let h = added.size().y + s(4.0);
+                    let r = Rect::from_min_size(Pos2::new(rect.right() - shortcut_room + s(4.0) - w, rect.center().y - h / 2.0), Vec2::new(w, h));
+                    (r, added, removed, gap, pad)
+                });
+                let badge_rect = badge.as_ref().map(|b| b.0);
+                let on_badge = |p: Option<Pos2>| p.zip(badge_rect).is_some_and(|(p, r)| r.contains(p));
+                let badge_hovered = resp.hovered() && on_badge(resp.hover_pos());
+                if let Some((r, added, removed, gap, pad)) = badge {
+                    if badge_hovered {
+                        painter.rect_filled(r, 4.0, theme::sidebar_active());
+                    }
+                    let y = r.center().y - added.size().y / 2.0;
+                    let x = r.left() + pad;
+                    let removed_x = x + added.size().x + gap;
+                    painter.galley(Pos2::new(x, y), added, theme::done());
+                    painter.galley(Pos2::new(removed_x, y), removed, theme::removed());
+                }
+                // Stop short of the badge and the ⌘N shortcut (and the arrow after the name).
+                let right_room = match badge_rect {
+                    Some(r) => rect.right() - r.left() + s(6.0),
+                    None => shortcut_room,
+                };
                 let mut job = egui::text::LayoutJob::single_section(
                     state::folder_name(&folder),
                     egui::TextFormat::simple(FontId::new(s(13.0), FontFamily::Name(render::BOLD_FAMILY.into())), name_color),
                 );
-                job.wrap = egui::text::TextWrapping::truncate_at_width(width - 10.0 - s(40.0) - if collapsed { s(16.0) } else { 0.0 });
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width - 10.0 - right_room - if collapsed { s(16.0) } else { 0.0 });
                 let galley = painter.layout_job(job);
                 let name_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley.size());
                 painter.galley(name_rect.min, galley, name_color);
@@ -1883,12 +1994,24 @@ impl App {
                         theme::muted(),
                     );
                 }
-                let resp = resp.on_hover_text(state::tildify(&folder));
+                let resp = match stat.filter(|_| badge_hovered) {
+                    Some(stat) => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        resp.on_hover_text(diff_tooltip(stat))
+                    }
+                    None => resp.on_hover_text(state::tildify(&folder)),
+                };
                 if resp.clicked() {
-                    folder_clicked = Some(folder.clone());
+                    if on_badge(resp.interact_pointer_pos()) {
+                        diff_open = Some(folder.clone());
+                    } else {
+                        folder_clicked = Some(folder.clone());
+                    }
                 }
-                let is_repo = folder.join(".git").is_dir();
                 resp.context_menu(|ui| {
+                    if stat.is_some() && ui.button("Show uncommitted changes").clicked() {
+                        diff_open = Some(folder.clone());
+                    }
                     if ui.button("Resume a Claude session…  ⌘R").clicked() {
                         resume_in = Some(folder.clone());
                     }
@@ -2144,8 +2267,8 @@ impl App {
                     tip.push("Right-click to open a tab here, or to remove the worktree.".into());
                     let resp = resp.on_hover_text(tip.join("\n"));
                     // The editor already showing its changes, if there is one.
-                    let review = in_wt.iter().copied().find(|id| self.tab(*id).is_some_and(|t| t.review && t.editor_running));
-                    let show_changes = || (wt.path.clone(), Launch::Editor { review: true });
+                    let review = in_wt.iter().copied().find(|id| self.tab(*id).is_some_and(|t| t.review.is_some() && t.editor_running));
+                    let show_changes = || (wt.path.clone(), Launch::Editor { review: Some(Review::Branch) });
                     if resp.clicked() {
                         match review {
                             Some(id) => wt_open = Some(id),
@@ -2202,6 +2325,9 @@ impl App {
         }
         if let Some(repo) = worktree_in {
             self.ask_worktree(Some(repo));
+        }
+        if let Some(repo) = diff_open {
+            self.show_uncommitted(repo);
         }
         if let Some(folder) = idle_toggle {
             if let Some(i) = self.idle_worktrees_shown.iter().position(|f| *f == folder) {
@@ -3592,6 +3718,17 @@ fn draw_badge(painter: &egui::Painter, left: Pos2, text: &str, color: Color32, z
     painter.rect_filled(rect, 4.0 * zoom, color.gamma_multiply(0.14));
     painter.galley(rect.min + Vec2::new(6.0, 2.0) * zoom, galley, color);
     rect
+}
+
+/// What a repo's diff badge stands for.
+fn diff_tooltip(stat: DiffStat) -> String {
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    format!(
+        "{} not committed: {} added, {} removed\nClick to see the changes in the editor.",
+        plural(stat.files, "file", "files"),
+        plural(stat.added, "line", "lines"),
+        stat.removed,
+    )
 }
 
 /// Effort levels shade from muted (low) to warm (max).
