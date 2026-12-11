@@ -102,6 +102,47 @@ pub fn has_changes(path: &Path) -> bool {
     }
 }
 
+/// How much a checkout's tracked files differ from HEAD: staged and unstaged
+/// edits, not untracked files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// The uncommitted changes to tracked files at `root`, or None when there are
+/// none, or no commit yet to compare with. It takes no lock on the index, so
+/// asking often doesn't get in the way of git commands Claude runs there.
+pub fn uncommitted(root: &Path) -> Option<DiffStat> {
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stat = parse_numstat(&String::from_utf8_lossy(&out.stdout));
+    (stat.files > 0).then_some(stat)
+}
+
+/// `git diff --numstat -z --no-renames`: `<added>\t<removed>\t<path>\0` per
+/// file, with `-` for both counts on a binary file.
+fn parse_numstat(out: &str) -> DiffStat {
+    let mut stat = DiffStat::default();
+    for record in out.split('\0').filter(|r| !r.is_empty()) {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(a), Some(r), Some(_)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        stat.files += 1;
+        stat.added += a.parse::<usize>().unwrap_or(0);
+        stat.removed += r.parse::<usize>().unwrap_or(0);
+    }
+    stat
+}
+
 /// `git worktree remove`, forced when `force` (to drop uncommitted changes),
 /// then `git branch -d` for `branch` if given. That only deletes a branch
 /// whose commits are merged somewhere, so nothing committed is lost. Returns
@@ -278,6 +319,35 @@ mod tests {
         git(&repo, &["worktree", "add", "-q", "../repo-feat", "-b", "feat"]);
         git(&repo, &["worktree", "add", "-q", ".claude/worktrees/x", "-b", "worktree-x"]);
         (base, repo)
+    }
+
+    #[test]
+    fn numstat_counts_lines_and_binary_files() {
+        assert_eq!(parse_numstat(""), DiffStat::default());
+        let out = "3\t1\tsrc/a.rs\0-\t-\tlogo.png\00\t12\twith\ttab.txt\0";
+        assert_eq!(parse_numstat(out), DiffStat { files: 3, added: 3, removed: 13 });
+    }
+
+    #[test]
+    fn uncommitted_counts_tracked_edits_only() {
+        let base = std::env::temp_dir().join(format!("huckit-diff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        git(&base, &["init", "-q", "-b", "main"]);
+        // No commit yet: nothing to compare with.
+        assert_eq!(uncommitted(&base), None);
+        std::fs::write(base.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&base, &["add", "a.txt"]);
+        git(&base, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        assert_eq!(uncommitted(&base), None);
+        // Untracked files don't count.
+        std::fs::write(base.join("new.txt"), "x\n").unwrap();
+        assert_eq!(uncommitted(&base), None);
+        // Unstaged and staged edits both do.
+        std::fs::write(base.join("a.txt"), "one\n2\nthree\nfour\n").unwrap();
+        assert_eq!(uncommitted(&base), Some(DiffStat { files: 1, added: 2, removed: 1 }));
+        git(&base, &["add", "new.txt"]);
+        assert_eq!(uncommitted(&base), Some(DiffStat { files: 2, added: 3, removed: 1 }));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

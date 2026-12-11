@@ -48,7 +48,8 @@ an update.
   back with their Claude sessions resumed.
 - You can check Claude's work right there. ⌘O opens an editor in a new tab for
   the same folder, and it reloads when Claude changes the open file. Click a
-  worktree in the sidebar to see what changed in it since its base branch.
+  worktree in the sidebar to see what changed in it since its base branch, or
+  a repo's **+12 −3** to see what isn't committed yet.
 - It stays light. It's native Rust on Metal: about 75 MB for the app, against
   about 200 MB for each `claude` it runs.
 
@@ -185,7 +186,19 @@ change and on to the next file. ⌘⇧J goes back. The marks follow Claude's
 edits as it works. Clicking the worktree again goes back to this tab.
 
 From a terminal, `huckit edit --diff` does the same in any git checkout, and
-`--diff=<branch>` compares with a branch you choose.
+`--diff=<branch>` compares with a branch you choose (`--diff=HEAD` for what
+isn't committed).
+
+### Uncommitted changes
+
+When a repo's own checkout (not a worktree) has edits that aren't committed,
+its row in the sidebar shows their size: lines added in green and removed in
+red, such as **+12 −3**. Staged and unstaged edits to tracked files count;
+untracked files don't. Hover over it for the number of files. Click it and the
+editor opens on those changes, the same way as for a worktree, but compared
+with the last commit (**vs HEAD**), and lists new untracked files too.
+Clicking it again goes back to that tab.
+It goes away once everything is committed.
 
 ### Vim keys
 
@@ -380,7 +393,7 @@ about 200 MB for each `claude` process it runs.
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs, the editor keymap, and folder grouping |
-| `src/worktree.rs` | Git worktrees: which repo one belongs to, a repo's list, removing one, and the branch one came from |
+| `src/worktree.rs` | Git worktrees: which repo one belongs to, a repo's list, removing one, and the branch one came from. Also the size of a checkout's uncommitted changes |
 | `src/picker.rs` | The ⌘N folder list: recent folders, `~`, search and paths |
 | `src/dialog.rs` | The ⌘N folder picker and the fork/rename name dialog |
 | `src/intro.rs` | The first-run intro, ending with the choice of editor keys |
