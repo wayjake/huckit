@@ -38,11 +38,36 @@ pub struct PromptLog {
     /// format). No hook fires for that, so this is how a turn that never
     /// reached Stop is known to be over.
     pub interrupted_at: Option<String>,
+    /// Background tasks Claude was told have ended. No hook fires for that
+    /// until Claude's next turn, and some notifications (a lost artifact
+    /// watch) wait for your next prompt, so this is how the sidebar knows.
+    pub ended_tasks: Vec<TaskEnd>,
+}
+
+/// A `<task-notification>` saying a background task is over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskEnd {
+    /// The task it names, when it names one.
+    pub task_id: Option<String>,
+    /// The artifact a watch was on, for "Stopped watching" notices, which
+    /// name no task.
+    pub url: Option<String>,
+    /// Transcript timestamp format.
+    pub at: String,
 }
 
 impl PromptLog {
     pub fn new(path: PathBuf, session: String) -> PromptLog {
-        PromptLog { path, session, offset: 0, prompts: Vec::new(), model: None, effort: None, interrupted_at: None }
+        PromptLog {
+            path,
+            session,
+            offset: 0,
+            prompts: Vec::new(),
+            model: None,
+            effort: None,
+            interrupted_at: None,
+            ended_tasks: Vec::new(),
+        }
     }
 
     /// Read whatever was appended since last time. Returns true if new
@@ -57,6 +82,7 @@ impl PromptLog {
             self.model = None;
             self.effort = None;
             self.interrupted_at = None;
+            self.ended_tasks.clear();
         }
         if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;
@@ -79,6 +105,7 @@ impl PromptLog {
         if let Some(at) = lines().rev().find_map(parse_interrupt) {
             self.interrupted_at = Some(at);
         }
+        self.ended_tasks.extend(lines().filter_map(parse_task_end));
         for line in bytes[..end].split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { continue };
             if let Some(prompt) = parse_line(line, &self.session) {
@@ -181,6 +208,59 @@ pub fn parse_interrupt(line: &str) -> Option<String> {
         return None;
     }
     entry.get("timestamp").and_then(Value::as_str).map(str::to_string)
+}
+
+/// A background task's end, if the line records one. Claude writes each
+/// `<task-notification>` when it's queued (a `queue-operation`) and again
+/// when it's delivered; either will do. A notification with a `<status>`
+/// other than running is a task finishing, failing or being stopped. Monitor
+/// events name their task too, but carry no status. A lost artifact watch
+/// names the artifact instead ("Stopped watching …").
+pub fn parse_task_end(line: &str) -> Option<TaskEnd> {
+    if !line.contains("<task-notification>") {
+        return None;
+    }
+    let entry: Value = serde_json::from_str(line).ok()?;
+    if entry.get("isSidechain") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    let at = entry.get("timestamp").and_then(Value::as_str)?.to_string();
+    let text = find_text(&entry, "<task-notification>")?;
+    let task_id = tag(text, "task-id").filter(|s| !s.is_empty());
+    let over = match tag(text, "status") {
+        Some(status) => !matches!(status.as_str(), "running" | "pending"),
+        None => false,
+    };
+    if task_id.is_some() && over {
+        return Some(TaskEnd { task_id, url: None, at });
+    }
+    let stopped_watching = tag(text, "task-type").as_deref() == Some("artifact-watch-lifecycle")
+        && tag(text, "summary").is_some_and(|s| s.starts_with("Stopped watching"));
+    if stopped_watching {
+        let url = tag(text, "event").as_deref().and_then(first_url)?;
+        return Some(TaskEnd { task_id: None, url: Some(url), at });
+    }
+    None
+}
+
+/// The first string in a JSON value that contains `needle`.
+fn find_text<'a>(value: &'a Value, needle: &str) -> Option<&'a str> {
+    match value {
+        Value::String(s) => s.contains(needle).then_some(s.as_str()),
+        Value::Array(items) => items.iter().find_map(|v| find_text(v, needle)),
+        Value::Object(map) => map.values().find_map(|v| find_text(v, needle)),
+        _ => None,
+    }
+}
+
+/// The first `https://` URL in some text.
+pub fn first_url(text: &str) -> Option<String> {
+    let start = text.find("https://")?;
+    let url: String = text[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | '"' | '\'' | '<' | '>' | ','))
+        .collect();
+    Some(url.trim_end_matches(['.', ';', ':']).to_string())
 }
 
 /// `claude-opus-5-5` → `Opus 5.5`, `claude-3-5-sonnet-20241022` → `Sonnet 3.5`.
@@ -505,5 +585,42 @@ mod tests {
         log.refresh();
         assert_eq!(log.interrupted_at.as_deref(), Some("2026-12-04T16:00:00.000Z"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn task_ends() {
+        let queued = |content: &str| {
+            line(serde_json::json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-11T05:49:53.695Z", "content": content}))
+        };
+        let done = queued("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>");
+        assert_eq!(
+            parse_task_end(&done),
+            Some(TaskEnd { task_id: Some("b1".into()), url: None, at: "2026-12-11T05:49:53.695Z".into() })
+        );
+        // A monitor's events name it but don't end it.
+        let event = queued("<task-notification>\n<task-id>b2</task-id>\n<summary>Monitor event: \"CI\"</summary>\n<event>passed</event>\n</task-notification>");
+        assert_eq!(parse_task_end(&event), None);
+        let running = queued("<task-notification><task-id>b3</task-id><status>running</status></task-notification>");
+        assert_eq!(parse_task_end(&running), None);
+
+        // A lost artifact watch names the artifact, not the task.
+        let lost = queued("<task-notification>\n<task-type>artifact-watch-lifecycle</task-type>\n<summary>Stopped watching Artifact: \"Premier downgrade scenarios\" (connection lost)</summary>\n<event>Watch on https://claude.ai/artifact/7j6nTTaSPW2ZtHJyVBsGWN ended — the live connection kept failing.</event>\n</task-notification>");
+        assert_eq!(parse_task_end(&lost).unwrap().url.as_deref(), Some("https://claude.ai/artifact/7j6nTTaSPW2ZtHJyVBsGWN"));
+        let other = queued("<task-notification>\n<task-type>artifact-watch-lifecycle</task-type>\n<summary>Another session of this conversation is open while replies are armed on \"X\"</summary>\n<event>See https://claude.ai/artifact/abc</event>\n</task-notification>");
+        assert_eq!(parse_task_end(&other), None);
+
+        // Delivered as a user message, too.
+        let delivered = line(serde_json::json!({"type": "user", "timestamp": "t", "message": {"content": [{"type": "text", "text": "<task-notification><task-id>a9</task-id><status>failed</status></task-notification>"}]}}));
+        assert_eq!(parse_task_end(&delivered).unwrap().task_id.as_deref(), Some("a9"));
+    }
+
+    #[test]
+    fn first_urls() {
+        assert_eq!(
+            first_url("live updates for artifact https://claude.ai/artifact/7j6n (auto-armed on publish)").as_deref(),
+            Some("https://claude.ai/artifact/7j6n")
+        );
+        assert_eq!(first_url("Watch on https://x.y/a. Then").as_deref(), Some("https://x.y/a"));
+        assert_eq!(first_url("no link"), None);
     }
 }

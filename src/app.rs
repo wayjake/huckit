@@ -107,6 +107,8 @@ struct Tab {
     /// Background work still going after Claude's turn ended: subagents,
     /// shells, monitors, loops.
     background: Vec<Activity>,
+    /// When the turn that left them running ended.
+    background_since: Option<SystemTime>,
     /// Something happened while you were looking elsewhere.
     unseen: bool,
     /// Since when Claude has been waiting on you (finished, or asking), while
@@ -599,6 +601,7 @@ impl App {
             asking: false,
             activity: None,
             background: Vec::new(),
+            background_since: None,
             unseen: false,
             waiting_since: None,
             active_at: None,
@@ -1324,6 +1327,7 @@ impl App {
                 tab.status = Some(hook.status);
                 tab.activity = hook.activity;
                 tab.background = hook.background;
+                tab.background_since = hook.stopped_at;
             }
 
             // A tab moves with its shell's cd, and with Claude into a worktree.
@@ -2680,6 +2684,29 @@ impl App {
         }
     }
 
+    /// A background task that ends while Claude is idle fires no hook until
+    /// Claude's next turn, and a lost artifact watch doesn't start one at
+    /// all, so the list from the last Stop would keep the tab spinning. The
+    /// transcript records each end, so drop what's ended since that Stop.
+    fn settle_background(&mut self) {
+        for tab in &mut self.tabs {
+            if tab.background.is_empty() {
+                continue;
+            }
+            let (Some(since), Some(log)) = (tab.background_since, self.prompt_logs.get(&tab.id)) else { continue };
+            let since = prompts::iso(since);
+            let ended: Vec<&prompts::TaskEnd> = log.ended_tasks.iter().filter(|e| e.at.as_str() > since.as_str()).collect();
+            if ended.is_empty() {
+                continue;
+            }
+            tab.background.retain(|a| {
+                !ended.iter().any(|e| {
+                    (e.task_id.is_some() && e.task_id == a.task_id) || (e.url.is_some() && a.kind == "monitor" && e.url == a.url)
+                })
+            });
+        }
+    }
+
     /// Scroll a tab back to where you asked its `index`th prompt.
     fn jump_to_prompt(&mut self, id: u64, index: usize) {
         if self.active != Some(id) {
@@ -3245,6 +3272,7 @@ impl eframe::App for App {
             self.poll();
             self.refresh_prompts();
             self.settle_interrupts();
+            self.settle_background();
             self.last_poll = Instant::now();
         }
         self.step_seek(ctx);
