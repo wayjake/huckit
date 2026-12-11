@@ -381,8 +381,17 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
     let turn_over = stop.is_some_and(|(_, _, _, at)| {
         events.iter().all(|(_, _, s, other)| *s != AgentStatus::Busy || other <= at)
     });
+    // A Claude started since that Stop (resumed, or /clear) didn't inherit
+    // its tasks; they ended with the old process. Compacting keeps them.
+    let restarted = stop.is_some_and(|(_, _, _, stop_at)| {
+        events.iter().any(|(e, path, _, at)| {
+            *e == "SessionStart" && at > stop_at && read(path).get("source").and_then(Value::as_str) != Some("compact")
+        })
+    });
     let background = match stop {
-        Some((_, stop_path, ..)) if turn_over && status != AgentStatus::Ended => Activity::background(&read(stop_path)),
+        Some((_, stop_path, ..)) if turn_over && !restarted && status != AgentStatus::Ended => {
+            Activity::background(&read(stop_path))
+        }
         _ => Vec::new(),
     };
     let stopped_at = stop.map(|(.., at)| *at);
@@ -634,7 +643,15 @@ mod tests {
         wait();
         std::fs::write(dir.join("t.Notification.json"), r#"{"message":"Claude is waiting for your input"}"#).unwrap();
         assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
-        // ...but not once a new turn starts.
+        // ...or after compacting...
+        wait();
+        std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"compact"}"#).unwrap();
+        assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
+        // ...but not in a Claude resumed since, whose tasks died with the old one...
+        wait();
+        std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"resume"}"#).unwrap();
+        assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
+        // ...nor once a new turn starts.
         wait();
         std::fs::write(dir.join("t.UserPromptSubmit.json"), "{}").unwrap();
         assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
