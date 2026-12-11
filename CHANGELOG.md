@@ -10,6 +10,23 @@ the release is about. What's new and the GitHub release notes
 (wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
 a line on its own is a paragraph.
 
+## 0.1.0-beta.9 · 2026-12-11
+
+A start folder you can open from anywhere, hidden files in the editor, and
+no more spinners for background work that already ended.
+
+- **A start folder.** Set one in Preferences (⌘,), such as `~/Work`. ⌘⇧T,
+  or ⇧-clicking **+ shell**, opens a new shell there from any tab, so you
+  don't have to `cd` back out of a project. Huckit also opens there when you
+  start it from the Dock. Left empty, it's your home folder, as before.
+- **Hidden files in the editor.** The listing and the file tree now show
+  dotfiles like `.env` and `.github`, dimmed. ⌘⇧. hides or shows them, as in
+  Finder. Typing `.` jumps to a dotfile instead of toggling them.
+- **No more stuck spinners.** A tab stops showing background work as
+  running once its last task ends, even if Claude doesn't take another turn.
+  A lost artifact watch ("connection lost") used to keep a tab spinning
+  until you sent it a prompt.
+
 ## 0.1.0-beta.8 · 2026-12-09
 
 Huckit comes in light, ⌃Tab jumps between Claude sessions, and Caps Lock is
