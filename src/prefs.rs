@@ -1,5 +1,5 @@
-//! Preferences (⌘,): appearance, the editor's keys, update checks, the
-//! overview, and the intro.
+//! Preferences (⌘,): appearance, the start folder, the editor's keys,
+//! update checks, the overview, and the intro.
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 
@@ -28,6 +28,8 @@ pub enum Outcome {
     IdleMinutes(u32),
     /// Caps Lock is Esc in the editor, or not.
     CapsEsc(bool),
+    /// Where ⌘⇧T opens a shell. None is your home folder.
+    StartFolder(Option<std::path::PathBuf>),
     Intro,
 }
 
@@ -37,7 +39,20 @@ fn help(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::muted())).wrap());
 }
 
-pub fn show(ctx: &egui::Context, appearance: Appearance, keymap: Keymap, check_updates: bool, idle_overview: bool, idle_minutes: u32, caps_esc: bool, user_hooks: bool) -> Outcome {
+/// `start_folder` is the text in the start folder's field, kept between
+/// frames by the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ctx: &egui::Context,
+    appearance: Appearance,
+    keymap: Keymap,
+    check_updates: bool,
+    idle_overview: bool,
+    idle_minutes: u32,
+    caps_esc: bool,
+    user_hooks: bool,
+    start_folder: &mut String,
+) -> Outcome {
     // ↑ ↓ pick the editor keys, until Tab has put the keyboard on a control:
     // then egui moves between controls with them, and Space picks.
     let tabbing = ctx.memory(|m| m.focused().is_some());
@@ -75,6 +90,26 @@ pub fn show(ctx: &egui::Context, appearance: Appearance, keymap: Keymap, check_u
                 ui,
                 "System follows macOS. Claude Code has its own colors: pick a matching theme with /theme in Claude.",
             );
+
+            heading(ui, "Start folder");
+            let field = ui.add(
+                egui::TextEdit::singleline(start_folder).hint_text("~").desired_width(f32::INFINITY),
+            );
+            let typed = start_folder.trim();
+            let path = (!typed.is_empty()).then(|| crate::state::expand_tilde(typed));
+            let usable = path.as_ref().is_none_or(|p| p.is_dir());
+            if field.changed() && usable {
+                outcome = Outcome::StartFolder(path);
+            }
+            if usable {
+                help(
+                    ui,
+                    "Where ⌘⇧T opens a new shell, wherever you are, and where Huckit opens when it isn't \
+                         started from a folder. Empty is your home folder.",
+                );
+            } else {
+                ui.label(RichText::new("That isn't a folder, so ⌘⇧T still opens the last folder typed here.").size(12.0).color(theme::needs_input()));
+            }
 
             heading(ui, "Editor keys");
             ui.add(
