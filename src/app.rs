@@ -315,6 +315,10 @@ pub struct App {
     idle_minutes: u32,
     /// Caps Lock is Esc while an editor tab has the keyboard.
     caps_esc_pref: bool,
+    /// Where ⌘⇧T opens a shell. None is your home folder.
+    start_folder: Option<PathBuf>,
+    /// The start folder's field in Preferences, as typed.
+    start_folder_text: String,
     caps_esc: CapsEsc,
     /// System, Dark or Light (Preferences).
     appearance: Appearance,
@@ -368,9 +372,11 @@ impl App {
         let _ = std::fs::create_dir_all(&hooks_dir);
         prune_old_hook_files(&hooks_dir);
 
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+        // Opened from the Dock or Finder, Huckit starts in `/`: use your
+        // start folder instead.
+        let saved = state::load();
         let launch_dir = std::env::current_dir().ok().filter(|d| d != Path::new("/"));
-        let fallback_cwd = start_dir.clone().or(launch_dir).unwrap_or(home);
+        let fallback_cwd = start_dir.clone().or(launch_dir).unwrap_or_else(|| start_folder_or_home(saved.start_folder.as_deref()));
 
         let mut app = App {
             tabs: Vec::new(),
@@ -424,11 +430,13 @@ impl App {
             user_hooks_declined: false,
             idle_minutes: overview::IDLE_MINUTES,
             caps_esc_pref: true,
+            start_folder: None,
+            start_folder_text: String::new(),
             caps_esc: CapsEsc::start(),
             appearance: Appearance::System,
         };
 
-        app.restore(state::load());
+        app.restore(saved);
         // Draw the first frame in the right colors, not dark and then light.
         app.apply_appearance(&cc.egui_ctx);
         if start.dir.is_some() || start.claude {
@@ -454,6 +462,7 @@ impl App {
         self.user_hooks_declined = saved.user_hooks_declined;
         self.idle_minutes = saved.idle_minutes.filter(|m| *m > 0).unwrap_or(overview::IDLE_MINUTES);
         self.caps_esc_pref = saved.caps_esc.unwrap_or(true);
+        self.start_folder = saved.start_folder.clone();
         self.appearance = saved.appearance.unwrap_or_default();
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
@@ -709,6 +718,12 @@ impl App {
         self.spawn(cwd, Launch::Shell);
     }
 
+    /// ⌘⇧T: a new shell in your start folder, wherever you are.
+    fn new_shell_at_start(&mut self) {
+        let dir = start_folder_or_home(self.start_folder.as_deref());
+        self.spawn(dir, Launch::Shell);
+    }
+
     fn new_editor(&mut self) {
         let cwd = self.current_cwd();
         self.spawn(cwd, Launch::Editor { review: false });
@@ -876,6 +891,7 @@ impl App {
             self.dialog = None;
         } else if self.dialog.is_none() || matches!(self.dialog, Some(Dialog::Help(_))) {
             self.dialog = None;
+            self.start_folder_text = self.start_folder.as_deref().map(state::tildify).unwrap_or_default();
             self.open_dialog(Dialog::Prefs);
         }
     }
@@ -1016,7 +1032,17 @@ impl App {
                 changelog::Outcome::Open => {}
                 changelog::Outcome::Close => return,
             },
-            Dialog::Prefs => match prefs::show(ctx, self.appearance, self.keymap.unwrap_or_default(), self.check_updates, self.idle_overview, self.idle_minutes, self.caps_esc_pref, self.user_hooks) {
+            Dialog::Prefs => match prefs::show(
+                ctx,
+                self.appearance,
+                self.keymap.unwrap_or_default(),
+                self.check_updates,
+                self.idle_overview,
+                self.idle_minutes,
+                self.caps_esc_pref,
+                self.user_hooks,
+                &mut self.start_folder_text,
+            ) {
                 prefs::Outcome::Open => {}
                 prefs::Outcome::Close => return,
                 prefs::Outcome::Keymap(k) => self.set_keymap(k),
@@ -1039,6 +1065,10 @@ impl App {
                 }
                 prefs::Outcome::CapsEsc(on) => {
                     self.caps_esc_pref = on;
+                    self.mark_dirty();
+                }
+                prefs::Outcome::StartFolder(dir) => {
+                    self.start_folder = dir;
                     self.mark_dirty();
                 }
                 prefs::Outcome::CheckNow => {
@@ -1507,6 +1537,7 @@ impl App {
             user_hooks_declined: self.user_hooks_declined,
             idle_minutes: Some(self.idle_minutes),
             caps_esc: Some(self.caps_esc_pref),
+            start_folder: self.start_folder.clone(),
             appearance: Some(self.appearance),
             light: theme::is_light(),
         });
@@ -1555,6 +1586,7 @@ impl App {
             return false;
         }
         match key {
+            Key::T if m.shift => self.new_shell_at_start(),
             Key::T => self.new_shell(),
             Key::E if m.shift => self.ask_worktree(None),
             Key::E => self.new_claude(),
@@ -2243,8 +2275,12 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if ui.small_button("+ shell").on_hover_text("New shell here  ⌘T").clicked() {
-                self.new_shell();
+            let shell = ui.small_button("+ shell").on_hover_text(format!(
+                "New shell here  ⌘T\n⇧-click: in {}  ⌘⇧T",
+                state::tildify(&start_folder_or_home(self.start_folder.as_deref()))
+            ));
+            if shell.clicked() {
+                if ui.input(|i| i.modifiers.shift) { self.new_shell_at_start() } else { self.new_shell() }
             }
             if ui.small_button("+ claude").on_hover_text("New Claude session here  ⌘E").clicked() {
                 self.new_claude();
@@ -3601,6 +3637,13 @@ fn tab_tooltip(tab: &Tab) -> String {
         lines.extend(tab.background.iter().map(|a| format!("  {}", describe(a))));
     }
     lines.join("\n")
+}
+
+/// Your start folder, while it's still there; your home folder otherwise.
+fn start_folder_or_home(start: Option<&Path>) -> PathBuf {
+    start.filter(|dir| dir.is_dir()).map(Path::to_path_buf).unwrap_or_else(|| {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
+    })
 }
 
 fn strip_status_glyph(title: &str) -> &str {

@@ -153,6 +153,7 @@ fn basics(ui: &mut egui::Ui) {
         ui,
         &[
             ("⌘T", "A new shell in this tab's folder."),
+            ("⌘⇧T", "A new shell in your start folder, wherever you are. Set it in Preferences (⌘,); it's your home folder until you do."),
             ("⌘N", "A new tab in a folder you pick. Recent folders come first; type to search, or type a path like Desktop/site. Tab looks inside the selected folder. ⌘Enter starts Claude there."),
             ("⌘1 … ⌘9", "Jump to a folder. ⌘9 is always the last one."),
             ("⌃Tab", "The next tab running Claude, in any folder. ⌃⇧Tab goes back."),
@@ -389,6 +390,7 @@ fn all_keys(ui: &mut egui::Ui) {
         ui,
         &[
             ("⌘T", "New shell in this tab's folder."),
+            ("⌘⇧T", "New shell in your start folder (Preferences)."),
             ("⌘N", "New tab in a folder you pick. ⌘Enter starts Claude there."),
             ("⌘E", "New Claude session in this tab's folder."),
             ("⌘R", "Resume a past Claude session of this folder."),

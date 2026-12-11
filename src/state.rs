@@ -68,6 +68,10 @@ pub struct Saved {
     /// System, Dark or Light. None (an older state file) means System.
     #[serde(default)]
     pub appearance: Option<Appearance>,
+    /// Where ⌘⇧T opens a shell, and the first tab when Huckit isn't started
+    /// from a folder. None means your home folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_folder: Option<PathBuf>,
     /// Whether the window was drawn light when this was saved. The editor (a
     /// separate process) can't see macOS's setting through the terminal, so
     /// on System it goes by this.
@@ -287,6 +291,20 @@ pub fn group_root(cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
 }
 
+/// A path as typed: `~` and `~/x` are under your home folder. Leading and
+/// trailing spaces are dropped.
+pub fn expand_tilde(text: &str) -> PathBuf {
+    let text = text.trim();
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    if text == "~" {
+        home()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        home().join(rest)
+    } else {
+        PathBuf::from(text)
+    }
+}
+
 /// `~/Work/huckit` instead of `/Users/me/Work/huckit`.
 pub fn tildify(path: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME")
@@ -375,5 +393,22 @@ mod tests {
         // Nothing to copy from.
         assert!(!copy_data_dir(&base.join("missing"), &base.join("other")).unwrap());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn start_folder_in_state_file() {
+        let old: Saved = serde_json::from_str(r#"{"tabs":[]}"#).unwrap();
+        assert_eq!(old.start_folder, None);
+        let json = serde_json::to_string(&Saved { start_folder: Some("/Users/me/Work".into()), ..Default::default() }).unwrap();
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.start_folder, Some(PathBuf::from("/Users/me/Work")));
+    }
+
+    #[test]
+    fn tilde_expands() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde(" ~/Work "), home.join("Work"));
+        assert_eq!(expand_tilde("/tmp"), PathBuf::from("/tmp"));
     }
 }
