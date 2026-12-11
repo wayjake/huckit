@@ -229,7 +229,7 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
     let right = format!(
         "{}{}{} ",
         review_changes(app).map(|c| format!("{} · ", review_label(c))).unwrap_or_default(),
-        if app.show_hidden { "hidden shown · " } else { "" },
+        if app.show_hidden { "" } else { "dotfiles hidden · " },
         count_label(&app.listing.entries)
     );
     let room = header.width.saturating_sub(right.width() as u16 + 2);
@@ -317,7 +317,7 @@ fn listing(app: &mut App, f: &mut Frame, area: Rect) {
     // Status line.
     let back = app.doc.as_ref().map(|d| format!("  esc back to {}", d.name())).unwrap_or_default();
     let next = if app.review.is_some() { "  ⌘J next change" } else { "" };
-    let hints = format!(" ↑↓ move  ↵ open  ← up  type to jump  . hidden{next}{back}  ⌃Q quit");
+    let hints = format!(" ↑↓ move  ↵ open  ← up  type to jump  ⌘⇧. hidden{next}{back}  ⌃Q quit");
     status_line(app, buf, status, &hints, "");
 }
 
