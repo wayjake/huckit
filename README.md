@@ -132,7 +132,8 @@ run it in any terminal as
 `/Applications/Huckit.app/Contents/MacOS/huckit edit [path]` (an alias makes
 that shorter). It opens on a listing of the
 folder: click a file or folder to open it, or use the arrow keys and Return.
-Type the start of a name to jump to it, and press `.` to show hidden files.
+Type the start of a name to jump to it. Hidden files are shown, dimmed;
+⌘⇧. hides them, as in Finder.
 The path at the top is clickable, one folder at a time.
 
 An open file has the folder's file tree on the right. Click a folder to fold

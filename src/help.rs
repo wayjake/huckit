@@ -253,8 +253,8 @@ fn editor(ui: &mut egui::Ui, help: &mut Help, keymap: Keymap) {
     para(
         ui,
         "⌘O opens a text editor in a new tab, for the folder you're in. It starts on a listing of the \
-         folder: click a file, or use the arrows and Return. Type the start of a name to jump to it, and \
-         press . to show hidden files. When Claude changes the open file, it reloads.",
+         folder: click a file, or use the arrows and Return. Type the start of a name to jump to it. \
+         Hidden files are shown, dimmed; ⌘⇧. hides them, as in Finder. When Claude changes the open file, it reloads.",
     );
     ui.add_space(4.0);
     ui.horizontal(|ui| {

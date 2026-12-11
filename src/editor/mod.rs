@@ -297,20 +297,24 @@ pub struct Review {
     answered: bool,
 }
 
+/// Hidden files start out shown, dimmed: .env, .github and .claude are
+/// often what you came to edit. ⌘⇧. hides them.
+const SHOW_HIDDEN: bool = true;
+
 impl App {
     fn new(root: PathBuf, open: Option<PathBuf>, diff: Option<Option<String>>) -> App {
         let (keymap, light, state_modified) = state::load_editor_prefs();
         crate::theme::set_light(light);
         let mut tree = Tree::new(root.clone());
-        tree.rebuild(false, None);
+        tree.rebuild(SHOW_HIDDEN, None);
         let mut app = App {
-            listing: Listing::new(root.clone(), false),
+            listing: Listing::new(root.clone(), SHOW_HIDDEN),
             root,
             view: View::Listing,
             tree,
             tree_visible: true,
             tree_width: 30,
-            show_hidden: false,
+            show_hidden: SHOW_HIDDEN,
             changed_only: true,
             doc: None,
             prompt: None,
@@ -851,6 +855,11 @@ impl App {
             self.request(After::Quit);
             return;
         }
+        // ⌘⇧. hides or shows hidden files anywhere, as in Finder.
+        if sup && matches!(k.code, KeyCode::Char('.' | '>')) {
+            self.toggle_hidden();
+            return;
+        }
         match self.view {
             View::Listing => self.listing_key(k),
             View::Editor if self.find.is_some() && self.vim.is_some() => self.vim_find_key(k),
@@ -1032,8 +1041,12 @@ impl App {
             KeyCode::Char('j' | 'J') if k.modifiers.contains(KeyModifiers::SUPER) => {
                 self.next_change(!k.modifiers.contains(KeyModifiers::SHIFT))
             }
-            KeyCode::Char('.') if !ctrl => self.toggle_hidden(),
             KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::SUPER) => {
+                // Starting a name with . shows hidden files, to jump to one.
+                let new_name = self.typeahead.0.is_empty() || self.typeahead.1.elapsed() > Duration::from_millis(900);
+                if c == '.' && new_name && !self.show_hidden {
+                    self.toggle_hidden();
+                }
                 // Type the start of a name to jump to it.
                 let (typed, at) = &mut self.typeahead;
                 if at.elapsed() > Duration::from_millis(900) {
@@ -1538,6 +1551,41 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_files_are_shown_and_dot_jumps_to_them() {
+        let dir = std::env::temp_dir().join(format!("huckit-hidden-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [".env", "main.rs", "README.md"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let mut app = App::new(dir.clone(), None, None);
+        let names = |app: &App| app.listing.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert!(names(&app).contains(&".env".to_string()));
+        let press = |app: &mut App, c: char, m: KeyModifiers| app.key(KeyEvent::new(KeyCode::Char(c), m));
+        let selected = |app: &App| {
+            let off = app.listing.has_parent() as usize;
+            app.listing.entries[app.listing.selected - off].name.clone()
+        };
+
+        // . starts a name; it no longer hides them.
+        press(&mut app, '.', KeyModifiers::NONE);
+        press(&mut app, 'e', KeyModifiers::NONE);
+        assert!(app.show_hidden);
+        assert_eq!(selected(&app), ".env");
+
+        // ⌘⇧. hides them, as in Finder...
+        press(&mut app, '.', KeyModifiers::SUPER | KeyModifiers::SHIFT);
+        assert!(!names(&app).contains(&".env".to_string()));
+        // ...and typing a . brings them back to jump to one.
+        app.typeahead.0.clear();
+        press(&mut app, '.', KeyModifiers::NONE);
+        assert!(app.show_hidden);
+        assert_eq!(selected(&app), ".env");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn base64() {
         assert_eq!(super::base64(b"hi"), "aGk=");
