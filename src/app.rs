@@ -1946,8 +1946,8 @@ impl App {
                 let stat = self.diff_stats.get(&folder).copied().filter(|_| is_repo);
                 let badge = stat.map(|stat| {
                     let font = FontId::proportional(s(11.0));
-                    let added = painter.layout_no_wrap(format!("+{}", stat.added), font.clone(), theme::done());
-                    let removed = painter.layout_no_wrap(format!("−{}", stat.removed), font, theme::removed());
+                    let added = painter.layout_no_wrap(format!("+{}", short_count(stat.added)), font.clone(), theme::done());
+                    let removed = painter.layout_no_wrap(format!("−{}", short_count(stat.removed)), font, theme::removed());
                     let gap = s(4.0);
                     let pad = s(5.0);
                     let w = added.size().x + gap + removed.size().x + 2.0 * pad;
@@ -3720,6 +3720,21 @@ fn draw_badge(painter: &egui::Painter, left: Pos2, text: &str, color: Color32, z
     rect
 }
 
+/// A line count short enough for the diff badge: 950, 9.7k, 12k, 1.2M.
+/// Rounded down, so it never claims more than there is.
+fn short_count(n: usize) -> String {
+    let tenths = |unit: usize| {
+        let t = n / (unit / 10);
+        if t % 10 == 0 { format!("{}", t / 10) } else { format!("{}.{}", t / 10, t % 10) }
+    };
+    match n {
+        ..1_000 => n.to_string(),
+        ..10_000 => format!("{}k", tenths(1_000)),
+        ..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{}M", tenths(1_000_000)),
+    }
+}
+
 /// What a repo's diff badge stands for.
 fn diff_tooltip(stat: DiffStat) -> String {
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -3884,5 +3899,18 @@ fn setup_style(ctx: &egui::Context) {
                 font.size = 12.0;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_badge_counts_stay_short() {
+        let cases = [(0, "0"), (999, "999"), (1_000, "1k"), (9_731, "9.7k"), (9_999, "9.9k"), (12_480, "12k"), (999_999, "999k"), (1_250_000, "1.2M")];
+        for (n, want) in cases {
+            assert_eq!(short_count(n), want, "{n}");
+        }
     }
 }
