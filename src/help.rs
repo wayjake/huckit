@@ -220,8 +220,9 @@ fn basics(ui: &mut egui::Ui) {
         ui,
         "Huckit checks for a new release every hour, downloads it in the background, and installs it when you \
          quit, so the next launch is the new version. The sidebar's footer says when one is waiting, with \
-         Restart now if you'd rather not wait. It never restarts by itself. Turn this off in Preferences, and \
-         new releases are offered instead.",
+         Restart now if you'd rather not wait. While Claude is working it asks first, and When idle restarts \
+         as soon as Claude's turns and subagents are done. It never restarts on its own otherwise. Turn this \
+         off in Preferences, and new releases are offered instead.",
     );
 }
 
@@ -250,7 +251,9 @@ fn claude(ui: &mut egui::Ui) {
     para(
         ui,
         "Quit, restart or update, and your tabs come back, with their Claude sessions resumed where they \
-         were. Editor tabs come back too.",
+         were. Editor tabs come back too. A Claude that was mid-turn is told to carry on from its last \
+         finished step, and what it had running in the background (shells, subagents, loops) is listed for \
+         it to start again. Whatever it was in the middle of writing or thinking is lost.",
     );
 }
 

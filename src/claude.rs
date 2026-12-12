@@ -52,7 +52,9 @@ pub enum ClaudeLaunch {
     /// `claude` the user typed by hand, which never reported its ID. A name,
     /// if given, is what Claude calls the session (`--name`).
     Fork { parent: Option<String>, name: Option<String> },
-    Resume { session: String },
+    /// Resume a session. A prompt, if given, is sent as Claude starts: how
+    /// a turn that Huckit's quitting cut off gets going again.
+    Resume { session: String, prompt: Option<String> },
     /// A new session in a new git worktree (`--worktree`), which Claude
     /// makes under `.claude/worktrees/`. With no name, Claude picks one.
     Worktree { name: Option<String> },
@@ -88,7 +90,7 @@ impl ClaudeLaunch {
                 "--session-id".into(),
                 session.into(),
             ],
-            ClaudeLaunch::Resume { session } => vec!["--resume".into(), session.clone()],
+            ClaudeLaunch::Resume { session, .. } => vec!["--resume".into(), session.clone()],
             ClaudeLaunch::Pick => vec!["--resume".into()],
         };
         if let ClaudeLaunch::Fork { name: Some(name), .. } = self {
@@ -104,6 +106,10 @@ impl ClaudeLaunch {
             args.push("--worktree".into());
             args.extend(name.clone());
         }
+        // The prompt is the one positional argument.
+        if let ClaudeLaunch::Resume { prompt: Some(prompt), .. } = self {
+            args.push(prompt.clone());
+        }
         args
     }
 
@@ -118,6 +124,33 @@ impl ClaudeLaunch {
         let args: Vec<String> = self.args_with(session, hooks).iter().map(|a| sh_quote(a)).collect();
         format!("claude {}; exec \"$SHELL\" -l", args.join(" "))
     }
+}
+
+/// What to tell a resumed Claude that Huckit's quitting stopped: the turn
+/// it was in (`mid_turn`, and the tool it was `running`), and the
+/// background work that died with it (`stopped`). None if it was idle with
+/// nothing running, which needs no word.
+pub fn resume_prompt(mid_turn: bool, running: Option<&str>, stopped: &[String]) -> Option<String> {
+    let mut text = if mid_turn {
+        let mut t = "Huckit restarted while you were working, which stopped your turn.".to_string();
+        if let Some(running) = running {
+            t.push_str(&format!(" You were running {running} when it stopped."));
+        }
+        t.push_str(" Carry on from where you left off.");
+        t
+    } else if !stopped.is_empty() {
+        "Huckit restarted, which stopped what you had running in the background.".to_string()
+    } else {
+        return None;
+    };
+    if !stopped.is_empty() {
+        text.push_str(if mid_turn { "\n\nThis was running in the background and stopped too:" } else { "\n\nIt was:" });
+        for s in stopped {
+            text.push_str(&format!("\n- {s}"));
+        }
+        text.push_str("\n\nStart again whatever you still need.");
+    }
+    Some(text)
 }
 
 pub fn sh_quote(s: &str) -> String {
@@ -268,7 +301,8 @@ pub struct HookState {
     pub cwd: Option<PathBuf>,
     /// The tool Claude is running, while it runs one.
     pub activity: Option<Activity>,
-    /// What's still running in the background since the turn ended.
+    /// What's still running in the background since the last turn ended.
+    /// A new turn doesn't end it, so it stays listed while one runs.
     pub background: Vec<Activity>,
     /// When that turn ended: the Stop the background list came from.
     pub stopped_at: Option<SystemTime>,
@@ -375,12 +409,9 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
 
     let activity = if event == "PreToolUse" { Activity::tool(&payload) } else { None };
     let asking = event == "Notification" && is_asking(&payload);
-    // The last turn's Stop, unless a turn has started since. A Notification
-    // that Claude is idle can come after it, so it needn't be the latest.
+    // The last turn's Stop. A Notification that Claude is idle can come
+    // after it, and a new turn can be running, so it needn't be the latest.
     let stop = events.iter().find(|(e, ..)| *e == "Stop");
-    let turn_over = stop.is_some_and(|(_, _, _, at)| {
-        events.iter().all(|(_, _, s, other)| *s != AgentStatus::Busy || other <= at)
-    });
     // A Claude started since that Stop (resumed, or /clear) didn't inherit
     // its tasks; they ended with the old process. Compacting keeps them.
     let restarted = stop.is_some_and(|(_, _, _, stop_at)| {
@@ -389,7 +420,7 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         })
     });
     let background = match stop {
-        Some((_, stop_path, ..)) if turn_over && !restarted && status != AgentStatus::Ended => {
+        Some((_, stop_path, ..)) if !restarted && status != AgentStatus::Ended => {
             Activity::background(&read(stop_path))
         }
         _ => Vec::new(),
@@ -558,6 +589,29 @@ mod tests {
     }
 
     #[test]
+    fn resume_sends_its_prompt_last() {
+        let resume = ClaudeLaunch::Resume { session: "A".into(), prompt: Some("Carry on".into()) };
+        let args = resume.args("A");
+        assert_eq!(args[..2], ["--resume", "A"]);
+        assert_eq!(args.last().map(String::as_str), Some("Carry on"));
+        let plain = ClaudeLaunch::Resume { session: "A".into(), prompt: None };
+        assert_eq!(plain.args("A").last().map(String::as_str), Some(hook_settings().as_str()));
+    }
+
+    #[test]
+    fn resume_prompt_says_what_stopped() {
+        assert_eq!(resume_prompt(false, None, &[]), None);
+        let turn = resume_prompt(true, Some("bash · npm test"), &[]).unwrap();
+        assert!(turn.contains("stopped your turn") && turn.contains("bash · npm test") && turn.contains("Carry on"));
+        assert!(!turn.contains("background"));
+        let stopped = ["loop · /babysit (*/5 * * * *)".to_string(), "agent · Explore: find hooks".to_string()];
+        let idle = resume_prompt(false, None, &stopped).unwrap();
+        assert!(!idle.contains("Carry on"));
+        assert!(idle.contains("\n- loop · /babysit (*/5 * * * *)\n- agent · Explore: find hooks"));
+        assert!(resume_prompt(true, None, &stopped).unwrap().contains("stopped too"));
+    }
+
+    #[test]
     fn pick_resumes_without_an_id() {
         let args = ClaudeLaunch::Pick.args("ignored");
         assert_eq!(args[..2], ["--resume", "--settings"]);
@@ -647,13 +701,13 @@ mod tests {
         wait();
         std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"compact"}"#).unwrap();
         assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
-        // ...but not in a Claude resumed since, whose tasks died with the old one...
-        wait();
-        std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"resume"}"#).unwrap();
-        assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
-        // ...nor once a new turn starts.
+        // ...or while a new turn runs, since the tasks keep going...
         wait();
         std::fs::write(dir.join("t.UserPromptSubmit.json"), "{}").unwrap();
+        assert_eq!(read_hook_state(&dir, "t").unwrap().background.len(), 3);
+        // ...but not in a Claude resumed since, whose tasks died with the old one.
+        wait();
+        std::fs::write(dir.join("t.SessionStart.json"), r#"{"source":"resume"}"#).unwrap();
         assert!(read_hook_state(&dir, "t").unwrap().background.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }

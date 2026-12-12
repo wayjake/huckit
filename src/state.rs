@@ -149,6 +149,16 @@ pub struct SavedTab {
     /// A name you gave the tab, shown instead of the one it would get.
     #[serde(default)]
     pub name: Option<String>,
+    /// Claude was mid-turn (working, or asking permission), so quitting
+    /// stopped it. The resumed Claude is told to carry on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mid_turn: bool,
+    /// The tool it was running then, described ("bash · npm test").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<String>,
+    /// Background work that quitting stopped, described the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<String>,
 }
 
 fn yes() -> bool {

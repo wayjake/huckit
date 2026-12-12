@@ -222,7 +222,9 @@ impl Updater {
     }
 
     /// Downloads and checks `release` in the background, to install on quit.
-    fn start_download(&mut self, release: Release) {
+    /// Download and stage a release without installing it: Ready once done,
+    /// back to Available if that fails.
+    pub fn start_download(&mut self, release: Release) {
         let Ok(bundle) = installable_bundle() else {
             self.phase = Phase::Available(release);
             return;
