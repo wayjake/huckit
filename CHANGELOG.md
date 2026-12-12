@@ -12,13 +12,18 @@ a line on its own is a paragraph.
 
 ## 0.1.0-beta.9 · 2026-12-11
 
-A start folder you can open from anywhere, hidden files in the editor, and
-no more spinners for background work that already ended.
+A start folder you can open from anywhere, uncommitted changes in the
+sidebar, hidden files in the editor, and no more spinners for background work
+that already ended.
 
 - **A start folder.** Set one in Preferences (⌘,), such as `~/Work`. ⌘⇧T,
   or ⇧-clicking **+ shell**, opens a new shell there from any tab, so you
   don't have to `cd` back out of a project. Huckit also opens there when you
   start it from the Dock. Left empty, it's your home folder, as before.
+- **Uncommitted changes in the sidebar.** When a repo has edits you haven't
+  committed, its row shows their size, like **+12 −3**. Click it to open the
+  editor on those changes, compared with the last commit. The folder's
+  right-click menu has **Show uncommitted changes** too.
 - **Hidden files in the editor.** The listing and the file tree now show
   dotfiles like `.env` and `.github`, dimmed. ⌘⇧. hides or shows them, as in
   Finder. Typing `.` jumps to a dotfile instead of toggling them.
