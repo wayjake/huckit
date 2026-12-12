@@ -382,9 +382,11 @@ helper swaps it in, so the next launch is the new version. Huckit never
 restarts by itself, since that would stop whatever Claude is doing; the
 sidebar footer says an update is waiting and offers **Restart now**, which
 reopens the app with your tabs. If Claude is mid-turn it asks again, and
-**When idle** waits instead: it restarts once no tab has a turn or a subagent
-or workflow running. Background shells, monitors and loops don't hold it up,
-since they can run for good and the resumed Claude starts them again. Turn
+**When idle** waits instead: it downloads the update if it hasn't yet, and
+restarts once no tab has a turn or a subagent or workflow running. Background
+shells, monitors and loops don't hold it up, since they can run for good and
+the resumed Claude starts them again; nor does a permission prompt, which
+Claude asks again. Turn
 **Update automatically** off in Preferences, or by right-clicking the version
 label, and new releases are only offered, with **Update and restart**.
 Right-click the version label to check now. An app that isn't in a folder you

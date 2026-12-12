@@ -152,8 +152,9 @@ impl Tab {
     }
 
     /// Claude's turn is over but it left work running in the background.
+    /// The list stays through the next turn, which this leaves out.
     fn backgrounded(&self) -> bool {
-        self.claude_live() && !self.background.is_empty() && self.status != Some(AgentStatus::Busy)
+        !self.background.is_empty() && self.claude_live() && !self.mid_turn()
     }
 
     /// Claude is in a turn: working, or stopped on a permission prompt.
@@ -165,7 +166,8 @@ impl Tab {
     /// Work that "Restart when idle" waits for: a turn, or a subagent or
     /// workflow left running after one. Shells, monitors and loops can run
     /// for good, and the resumed Claude starts them again, so they don't
-    /// hold a restart up.
+    /// hold a restart up. Nor does a permission prompt, which can wait for
+    /// good too; the resumed Claude asks again.
     fn holds_restart(&self) -> bool {
         self.status == Some(AgentStatus::Busy)
             || (self.backgrounded() && self.background.iter().any(|a| matches!(a.kind.as_str(), "agent" | "workflow")))
@@ -177,7 +179,7 @@ impl Tab {
         if !self.claude_live() {
             return None;
         }
-        if self.status == Some(AgentStatus::Busy) {
+        if self.mid_turn() {
             return self.activity.as_ref().map(|a| a.kind.clone());
         }
         let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -319,6 +321,9 @@ pub struct App {
     /// "When idle" was picked: restart into the update once no tab
     /// `holds_restart`.
     restart_when_idle: bool,
+    /// Each tab's (id, mid_turn, background count) at the last poll. A
+    /// change is saved, so a crash resumes from the right state too.
+    turn_marks: Vec<(u64, bool, usize)>,
     /// An update is staged; quit so the helper can swap it in.
     restarting: bool,
     /// The open dialog, if any. While one is open the terminal gets no input.
@@ -454,6 +459,7 @@ impl App {
             check_updates: true,
             confirm_restart: false,
             restart_when_idle: false,
+            turn_marks: Vec::new(),
             restarting: false,
             dialog: None,
             recent_folders: Vec::new(),
@@ -2677,6 +2683,15 @@ impl App {
         }
     }
 
+    /// Hook state, prompts, and what the hooks can't say: a turn stopped
+    /// with Esc, background tasks that have ended.
+    fn poll_and_settle(&mut self) {
+        self.poll();
+        self.refresh_prompts();
+        self.settle_interrupts();
+        self.settle_background();
+    }
+
     /// Restart into the update: at once if it's downloaded, after the
     /// download if not.
     fn restart_into_update(&mut self) {
@@ -2693,16 +2708,30 @@ impl App {
         }
     }
 
-    /// "When idle": restart once nothing holds it up. Gives up if the update
-    /// went away (it failed, or another took its place).
+    /// "When idle" was picked. An update not downloaded yet starts
+    /// downloading now, so the restart can wait for both.
+    fn wait_for_idle(&mut self) {
+        self.confirm_restart = false;
+        self.restart_when_idle = true;
+        if let Phase::Available(release) = self.updater.phase.clone() {
+            self.updater.start_download(release);
+        }
+    }
+
+    /// "When idle": restart once the update is downloaded and nothing holds
+    /// it up. Gives up if the download fails or the update goes away.
     fn restart_when_idle(&mut self) {
         if !self.restart_when_idle {
             return;
         }
-        if !matches!(self.updater.phase, Phase::Ready(_) | Phase::Available(_)) {
-            self.restart_when_idle = false;
-        } else if !self.tabs.iter().any(|t| t.holds_restart()) {
-            self.restart_into_update();
+        match self.updater.phase {
+            Phase::Downloading(_) => {}
+            Phase::Ready(_) => {
+                if !self.tabs.iter().any(|t| t.holds_restart()) {
+                    self.restart_into_update();
+                }
+            }
+            _ => self.restart_when_idle = false,
         }
     }
 
@@ -2720,7 +2749,7 @@ impl App {
         };
         let phase = self.updater.phase.clone();
         let (release, title, detail): (Option<update::Release>, String, Option<String>) = match &phase {
-            Phase::Downloading(r) => (None, format!("Downloading {}…", r.version), None),
+            Phase::Downloading(r) => (None, format!("Downloading {}…", r.version), detail.filter(|_| self.restart_when_idle)),
             Phase::Failed { release, message } => {
                 let mut chars = message.chars();
                 let message = chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>());
@@ -2802,8 +2831,7 @@ impl App {
                             } else if self.confirm_restart && busy > 0 {
                                 let tip = "Restart once no tab has Claude mid-turn or a subagent running. Shells, monitors and loops don't hold it up: Claude starts them again.";
                                 if ui.small_button("When idle").on_hover_text(tip).clicked() {
-                                    self.confirm_restart = false;
-                                    self.restart_when_idle = true;
+                                    self.wait_for_idle();
                                 }
                             }
                         }
@@ -3491,10 +3519,12 @@ impl eframe::App for App {
     /// covered, so agent status, exits and saving don't depend on being seen.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.last_poll.elapsed() >= POLL_EVERY {
-            self.poll();
-            self.refresh_prompts();
-            self.settle_interrupts();
-            self.settle_background();
+            self.poll_and_settle();
+            let marks: Vec<(u64, bool, usize)> = self.tabs.iter().map(|t| (t.id, t.mid_turn(), t.background.len())).collect();
+            if marks != self.turn_marks {
+                self.turn_marks = marks;
+                self.mark_dirty();
+            }
             self.last_poll = Instant::now();
         }
         self.step_seek(ctx);
@@ -3633,7 +3663,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.caps_esc.stop();
-        self.poll();
+        // Settled too, or a turn stopped with Esc would be saved as one
+        // Claude should carry on with.
+        self.poll_and_settle();
         self.save();
         // A downloaded update goes in now, for the next launch.
         self.updater.on_quit();
