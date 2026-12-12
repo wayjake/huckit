@@ -282,9 +282,10 @@ now (`bash`, `agent`, `edit`, `web`, `mcp`…), or after its turn, what it left
 running: background shells, subagents, monitors and workflows, and `/loop`
 loops or scheduled wakeups (`2 agents · loop`). Hover the tab for the details.
 The current tool comes from PreToolUse. The background list comes from the
-`background_tasks` and `session_crons` in Stop's payload. No hook fires when a
-background task finishes, so the list is as of the last turn; Claude usually
-takes another turn when one finishes, which refreshes it.
+`background_tasks` and `session_crons` in Stop's payload, and it stays through
+the next turn, since the tasks keep running. No hook fires when a background
+task finishes, so the list is as of the last turn; Claude usually takes another
+turn when one finishes, which refreshes it.
 
 A `claude` typed at a shell prompt doesn't get `--settings`, so on its own it
 can't report. When one is running without a status, the fleet panel offers
@@ -361,6 +362,17 @@ older ones. Help and the version label's right-click menu open it again.
 `~/Library/Application Support/Huckit/state.json`. Tabs that were running
 Claude come back with `claude --resume <id>`.
 
+Quitting stops Claude. Its transcript keeps every finished step (prompts, tool
+calls and their results), but not a reply or thinking still being streamed,
+and its background shells, subagents, monitors and `/loop` crons die with the
+process. So each tab also saves whether Claude was mid-turn (working, or at a
+permission prompt), the tool it was running, and its background list. If
+there's anything, the resumed Claude gets a first prompt
+(`claude --resume <id> "<prompt>"`) saying its turn was cut off and to carry on
+from where it left off, and listing the background work that stopped for it to
+start again. A tool that was running when it stopped, such as a long test run,
+runs again from the start.
+
 **Updates.** A few seconds after launch, then every hour, and when you come
 back to the window after 15 minutes or more, the installed app asks GitHub
 whether a newer release exists. If one does, it downloads the release's disk
@@ -369,7 +381,10 @@ for it, and copies the new app next to the old one. When you next quit, a
 helper swaps it in, so the next launch is the new version. Huckit never
 restarts by itself, since that would stop whatever Claude is doing; the
 sidebar footer says an update is waiting and offers **Restart now**, which
-reopens the app with your tabs (it asks again if Claude is mid-turn). Turn
+reopens the app with your tabs. If Claude is mid-turn it asks again, and
+**When idle** waits instead: it restarts once no tab has a turn or a subagent
+or workflow running. Background shells, monitors and loops don't hold it up,
+since they can run for good and the resumed Claude starts them again. Turn
 **Update automatically** off in Preferences, or by right-clicking the version
 label, and new releases are only offered, with **Update and restart**.
 Right-click the version label to check now. An app that isn't in a folder you
