@@ -29,6 +29,7 @@ use crate::picker::{self, Picker};
 use crate::prefs;
 use crate::procinfo;
 use crate::prompts::{self, PromptLog};
+use crate::relay::{self, Inboxes};
 use crate::render::{self, Metrics};
 use crate::seek;
 use crate::session::{self, Session, SpawnOptions, Waker};
@@ -56,6 +57,17 @@ const RECENT_MAX: usize = 30;
 const WORKTREES_EVERY: Duration = Duration::from_secs(2);
 /// How often each repo's uncommitted changes are counted again.
 const DIFFS_EVERY: Duration = Duration::from_secs(3);
+/// How often the branches of checkouts shared by Claude sessions are read
+/// again, for session news.
+const RELAY_EVERY: Duration = Duration::from_secs(3);
+/// A session that finished its turn this recently could have made the change
+/// a scan just found.
+const RELAY_WORKING: Duration = Duration::from_secs(8);
+/// The least time between two wake-ups of one session.
+const WAKE_GAP: Duration = Duration::from_secs(5 * 60);
+/// How long after pasting a wake-up Huckit presses Enter, so the paste and
+/// the key don't reach Claude as one read.
+const WAKE_ENTER_AFTER: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabKind {
@@ -130,6 +142,16 @@ struct Tab {
     /// A name you gave it (when forking, or with Rename), shown instead of
     /// Claude's title or the running program.
     name: Option<String>,
+    /// You've typed in the tab since Claude last took a prompt, so its input
+    /// box may hold a draft. Session news doesn't type over it.
+    typed: bool,
+    /// The turn Claude is in was started by a session-news wake-up, so how
+    /// it ends isn't passed on in turn.
+    relay_turn: bool,
+    /// When session news last woke it.
+    woken_at: Option<Instant>,
+    /// When to press Enter on a wake-up just pasted.
+    enter_at: Option<Instant>,
 }
 
 impl Tab {
@@ -364,6 +386,16 @@ pub struct App {
     caps_esc: CapsEsc,
     /// System, Dark or Light (Preferences).
     appearance: Appearance,
+    /// Pass news between the Claude sessions in a repo (Preferences).
+    session_news: bool,
+    /// The notes waiting for each tab's Claude.
+    inboxes: Inboxes,
+    /// Each shared checkout's branch and commit at the last scan, and each
+    /// repo's remote default branch.
+    heads: HashMap<PathBuf, relay::Head>,
+    upstreams: HashMap<PathBuf, relay::Head>,
+    relay_scan: Option<Receiver<relay::Scan>>,
+    last_relay_scan: Instant,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -481,6 +513,12 @@ impl App {
             start_folder_text: String::new(),
             caps_esc: CapsEsc::start(),
             appearance: Appearance::System,
+            session_news: true,
+            inboxes: Inboxes::new(claude::hooks_dir()),
+            heads: HashMap::new(),
+            upstreams: HashMap::new(),
+            relay_scan: None,
+            last_relay_scan: Instant::now(),
         };
 
         app.restore(saved);
@@ -510,6 +548,7 @@ impl App {
         self.idle_minutes = saved.idle_minutes.filter(|m| *m > 0).unwrap_or(overview::IDLE_MINUTES);
         self.caps_esc_pref = saved.caps_esc.unwrap_or(true);
         self.start_folder = saved.start_folder.clone();
+        self.session_news = saved.session_news.unwrap_or(true);
         self.appearance = saved.appearance.unwrap_or_default();
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
@@ -684,6 +723,10 @@ impl App {
             expanded: false,
             all_prompts: false,
             name: None,
+            typed: false,
+            relay_turn: false,
+            woken_at: None,
+            enter_at: None,
         });
         picker::remember(&mut self.recent_folders, &cwd_for_recent, RECENT_MAX);
         if !self.folder_order.contains(&group) {
@@ -697,6 +740,7 @@ impl App {
     fn close(&mut self, id: u64) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
         let tab = self.tabs.remove(idx);
+        self.inboxes.forget(&tab.uuid);
         claude::clear_hook_state(&self.hooks_dir, &tab.uuid);
         self.fallback_cwd = tab.cwd.clone();
         if self.active == Some(id) {
@@ -867,6 +911,178 @@ impl App {
             let _ = tx.send(stats);
         });
         self.diff_scan = Some(rx);
+    }
+
+    // ---- session news ----------------------------------------------------
+
+    /// Session news, each poll: passes on the turns that just ended
+    /// (`stops`), reads the shared checkouts' branches every `RELAY_EVERY`,
+    /// and brings the inbox files up to date.
+    fn relay(&mut self, stops: Vec<(String, String)>) {
+        // A Claude that's gone, or a tab back at a shell, keeps no news.
+        let gone: Vec<String> = self.tabs.iter().filter(|t| !t.claude_live()).map(|t| t.uuid.clone()).collect();
+        for tab in gone {
+            self.inboxes.forget(&tab);
+        }
+        if !self.session_news {
+            let all: Vec<String> = self.tabs.iter().map(|t| t.uuid.clone()).collect();
+            for tab in all {
+                self.inboxes.forget(&tab);
+            }
+            self.heads.clear();
+            self.upstreams.clear();
+            self.relay_scan = None;
+            return;
+        }
+        self.press_wake_enters();
+        let peers = self.peers();
+        let mut deliveries = Vec::new();
+        for (tab, message) in stops {
+            deliveries.extend(relay::route_turn(&peers, &tab, &message));
+        }
+
+        if let Some(rx) = &self.relay_scan {
+            match rx.try_recv() {
+                Ok(scan) => {
+                    self.relay_scan = None;
+                    deliveries.extend(self.apply_relay_scan(scan, &peers));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.relay_scan = None,
+            }
+        }
+        if self.relay_scan.is_none() && self.last_relay_scan.elapsed() >= RELAY_EVERY {
+            self.start_relay_scan(&peers);
+        }
+
+        let mut wake: Vec<String> = Vec::new();
+        for d in deliveries {
+            if d.urgent && !wake.contains(&d.to) {
+                wake.push(d.to.clone());
+            }
+            self.inboxes.push(&d.to, d.text);
+        }
+        for tab in wake {
+            self.wake(&tab);
+        }
+        self.inboxes.sync();
+    }
+
+    /// Every live Claude, as session news sees it.
+    fn peers(&self) -> Vec<relay::Peer> {
+        self.tabs
+            .iter()
+            .filter(|t| t.claude_live())
+            .map(|t| relay::Peer {
+                tab: t.uuid.clone(),
+                label: t.label(),
+                repo: t.group.clone(),
+                checkout: t.worktree.clone().unwrap_or_else(|| t.group.clone()),
+                working: t.status == Some(AgentStatus::Busy)
+                    || t.waiting_since.is_some_and(|w| w.elapsed().unwrap_or_default() < RELAY_WORKING),
+            })
+            .collect()
+    }
+
+    /// Reads, on a thread, the branch of each checkout in a repo where two
+    /// or more Claudes work, and the remote default branch of each such repo.
+    /// A repo with one Claude has no one to tell.
+    fn start_relay_scan(&mut self, peers: &[relay::Peer]) {
+        self.last_relay_scan = Instant::now();
+        let shared = |repo: &Path| peers.iter().filter(|p| p.repo == repo).count() > 1;
+        let mut checkouts: Vec<(PathBuf, Option<relay::Head>)> = Vec::new();
+        let mut repos: Vec<(PathBuf, Option<relay::Head>)> = Vec::new();
+        for p in peers.iter().filter(|p| shared(&p.repo)) {
+            if !checkouts.iter().any(|(c, _)| *c == p.checkout) {
+                checkouts.push((p.checkout.clone(), self.heads.get(&p.checkout).cloned()));
+            }
+            if p.repo.join(".git").is_dir() && !repos.iter().any(|(r, _)| *r == p.repo) {
+                repos.push((p.repo.clone(), self.upstreams.get(&p.repo).cloned()));
+            }
+        }
+        if checkouts.is_empty() {
+            self.heads.clear();
+            self.upstreams.clear();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(relay::scan(checkouts, repos));
+        });
+        self.relay_scan = Some(rx);
+    }
+
+    /// Keeps a scan's heads, and says who to tell about what moved. A
+    /// checkout left out of it is forgotten, so it starts afresh if it comes
+    /// back rather than reporting old news.
+    fn apply_relay_scan(&mut self, scan: relay::Scan, peers: &[relay::Peer]) -> Vec<relay::Delivery> {
+        let mut out = Vec::new();
+        self.heads.clear();
+        for (checkout, head, change) in scan.heads {
+            let Some(head) = head else { continue };
+            if let (Some(change), Some(p)) = (&change, peers.iter().find(|p| p.checkout == checkout)) {
+                out.extend(relay::route_checkout(peers, &p.repo, &checkout, &head, change));
+            }
+            self.heads.insert(checkout, head);
+        }
+        self.upstreams.clear();
+        for (repo, head, change) in scan.upstreams {
+            let Some(head) = head else { continue };
+            if let Some(change) = &change {
+                out.extend(relay::route_upstream(peers, &repo, &head, change));
+            }
+            self.upstreams.insert(repo, head);
+        }
+        out
+    }
+
+    /// Types a tab's news into its Claude and submits it, when that's safe:
+    /// Claude is waiting for you and not asking anything (Enter would answer
+    /// it), you haven't typed a draft there, you're not looking at it, and it
+    /// wasn't woken in the last `WAKE_GAP`. Otherwise the news waits in its
+    /// inbox for the next prompt or tool call.
+    fn wake(&mut self, uuid: &str) {
+        let looking = self.window_focused.then_some(self.active).flatten();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.uuid == uuid) else { return };
+        let waiting = matches!(tab.status, Some(AgentStatus::Done | AgentStatus::NeedsInput)) && !tab.asking;
+        let mode = *tab.session.term.lock().mode();
+        if !tab.claude_live()
+            || !waiting
+            || tab.typed
+            || tab.editor_running
+            || looking == Some(tab.id)
+            || tab.enter_at.is_some()
+            || tab.woken_at.is_some_and(|at| at.elapsed() < WAKE_GAP)
+            // Without bracketed paste, each line of it would be an Enter.
+            || !mode.contains(TermMode::BRACKETED_PASTE)
+        {
+            return;
+        }
+        let notes = self.inboxes.take(uuid);
+        if notes.is_empty() {
+            return;
+        }
+        tab.session.write(input::encode_paste(&relay::wake_prompt(&notes), mode));
+        tab.enter_at = Some(Instant::now() + WAKE_ENTER_AFTER);
+        tab.woken_at = Some(Instant::now());
+        tab.relay_turn = true;
+    }
+
+    /// Presses Enter on the wake-ups pasted a moment ago, unless you've
+    /// started typing there since: then it's yours to send.
+    fn press_wake_enters(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(at) = tab.enter_at else { continue };
+            if Instant::now() < at {
+                continue;
+            }
+            tab.enter_at = None;
+            if tab.typed || !tab.claude_live() || tab.asking {
+                tab.relay_turn = false;
+                continue;
+            }
+            tab.session.write(b"\r".to_vec());
+        }
     }
 
     /// Shows the uncommitted changes in `repo`'s own checkout in the editor,
@@ -1145,6 +1361,7 @@ impl App {
                 self.idle_minutes,
                 self.caps_esc_pref,
                 self.user_hooks,
+                self.session_news,
                 &mut self.start_folder_text,
             ) {
                 prefs::Outcome::Open => {}
@@ -1163,6 +1380,10 @@ impl App {
                     self.mark_dirty();
                 }
                 prefs::Outcome::UserHooks(on) => self.set_user_hooks(on),
+                prefs::Outcome::SessionNews(on) => {
+                    self.session_news = on;
+                    self.mark_dirty();
+                }
                 prefs::Outcome::IdleMinutes(minutes) => {
                     self.idle_minutes = minutes;
                     self.mark_dirty();
@@ -1391,6 +1612,8 @@ impl App {
         let mut switched: Vec<u64> = Vec::new();
         let window_focused = self.window_focused;
         let active = self.active;
+        // Turns that just ended, and how: news for the others in the checkout.
+        let mut stops: Vec<(String, String)> = Vec::new();
         for tab in &mut self.tabs {
             if tab.session.exited() {
                 exited.push(tab.id);
@@ -1457,6 +1680,20 @@ impl App {
                 }
                 if hook.status == AgentStatus::Busy && tab.status != Some(AgentStatus::Busy) {
                     tab.busy_since = Some(hook.changed_at);
+                    // It took a prompt, so the input box is empty again.
+                    tab.typed = false;
+                }
+                // A Stop we haven't seen, just now. One from before Huckit
+                // started is old news.
+                if let Some(at) = hook.stopped_at
+                    && Some(at) != tab.background_since
+                    && at.elapsed().unwrap_or_default() < RELAY_WORKING
+                {
+                    if std::mem::take(&mut tab.relay_turn) {
+                        // Its answer to a wake-up: for you, not the others.
+                    } else if let Some(message) = &hook.last_message {
+                        stops.push((tab.uuid.clone(), message.clone()));
+                    }
                 }
                 tab.status = Some(hook.status);
                 tab.activity = hook.activity;
@@ -1487,6 +1724,7 @@ impl App {
         for id in exited {
             self.close(id);
         }
+        self.relay(stops);
         for dir in moved_to {
             picker::remember(&mut self.recent_folders, &dir, RECENT_MAX);
         }
@@ -1528,7 +1766,7 @@ impl App {
                 let active = if self.active == Some(id) { " (active)" } else { "" };
                 let log = self.prompt_logs.get(&id);
                 out.push_str(&format!(
-                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={} worktree={:?} activity={:?} background={:?}\n",
+                    "=== {} / {}{active}  name={:?} kind={:?} fg={} editor={} claude_running={} status={:?} session={:?} forked_from={:?} model={:?} effort={:?} cwd={} worktree={:?} activity={:?} background={:?} news_waiting={} typed={} woken={}\n",
                     state::folder_name(&folder),
                     tab.label(),
                     tab.name,
@@ -1545,6 +1783,9 @@ impl App {
                     tab.worktree.as_deref().map(state::folder_name),
                     tab.activity_tag(),
                     tab.background.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
+                    self.inboxes.waiting(&tab.uuid),
+                    tab.typed,
+                    tab.woken_at.is_some(),
                 ));
                 out.push_str(&tab.session.screen_text());
             }
@@ -1648,6 +1889,7 @@ impl App {
             idle_minutes: Some(self.idle_minutes),
             caps_esc: Some(self.caps_esc_pref),
             start_folder: self.start_folder.clone(),
+            session_news: Some(self.session_news),
             appearance: Some(self.appearance),
             light: theme::is_light(),
         });
@@ -1781,8 +2023,9 @@ impl App {
         self.mark_dirty();
     }
 
-    fn write_to_active(&self, bytes: Vec<u8>) {
-        if let Some(tab) = self.active_tab() {
+    fn write_to_active(&mut self, bytes: Vec<u8>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.typed = true;
             {
                 let mut term = tab.session.term.lock();
                 term.selection = None;
@@ -3918,7 +4161,9 @@ fn prune_old_hook_files(dir: &Path) {
     let day = Duration::from_secs(24 * 3600);
     for entry in entries.flatten() {
         let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > day);
-        if old {
+        // Session news left from the last run is old news.
+        let news = entry.file_name().to_string_lossy().contains(".inbox.json");
+        if old || news {
             let _ = std::fs::remove_file(entry.path());
         }
     }

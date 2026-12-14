@@ -13,6 +13,7 @@ mod picker;
 mod prefs;
 mod procinfo;
 mod prompts;
+mod relay;
 mod render;
 mod seek;
 mod session;

@@ -1,5 +1,5 @@
 //! Preferences (⌘,): appearance, the start folder, the editor's keys,
-//! update checks, the overview, and the intro.
+//! update checks, the overview, Claude's hooks, session news, and the intro.
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 
@@ -30,6 +30,8 @@ pub enum Outcome {
     CapsEsc(bool),
     /// Where ⌘⇧T opens a shell. None is your home folder.
     StartFolder(Option<std::path::PathBuf>),
+    /// Pass news between the Claude sessions in a repo, or not.
+    SessionNews(bool),
     Intro,
 }
 
@@ -51,6 +53,7 @@ pub fn show(
     idle_minutes: u32,
     caps_esc: bool,
     user_hooks: bool,
+    session_news: bool,
     start_folder: &mut String,
 ) -> Outcome {
     // ↑ ↓ pick the editor keys, until Tab has put the keyboard on a control:
@@ -187,6 +190,19 @@ pub fn show(
                 "Huckit learns what each Claude is doing from hooks. It adds them to the Claude sessions it \
                      starts. This adds them to ~/.claude/settings.json too, so every Claude in a Huckit tab has \
                      them. They do nothing outside Huckit. A Claude reads them when it starts.",
+            );
+
+            heading(ui, "Session news");
+            let mut on = session_news;
+            if ui.checkbox(&mut on, "Tell each Claude what the others in its repo did").changed() {
+                outcome = Outcome::SessionNews(on);
+            }
+            help(
+                ui,
+                "When another session commits, switches the branch under it, or finishes a turn in the same \
+                     checkout, or a merge lands on the remote, Claude hears about it with its next prompt or \
+                     tool call. A session waiting for you whose branch changed is told right away, and says \
+                     what it means for its work.",
             );
 
             heading(ui, "Intro");
