@@ -10,6 +10,27 @@ the release is about. What's new and the GitHub release notes
 (wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
 a line on its own is a paragraph.
 
+## 0.1.0-beta.10 · 2026-12-14
+
+Claude sessions in the same repo now hear what the others did, and a
+restart no longer cuts a turn short.
+
+- **Session news.** When two or more Claudes work in one repo, each one is
+  told what the others did: new commits, a merged PR, a branch switched or
+  rewritten under it, and how a turn ended in the same checkout. The news
+  reaches Claude with your next prompt or its next tool call, without
+  interrupting anything. A switched or rewritten branch under a session
+  that's waiting for you is more urgent, so Huckit types the news into that
+  tab and Claude tells you what it means for its work. It doesn't do this in
+  a tab you've typed in or are looking at. Turn it off in Preferences (⌘,).
+- **Carry on after a restart.** Quitting or updating Huckit while Claude was
+  working used to leave the resumed conversation sitting there. Now Claude
+  is told its turn was cut off, and which background work stopped with it,
+  and carries on from its last finished step.
+- **Restart when idle.** When Claude is working, **Restart now** and
+  **Update and restart** now offer **When idle**. Huckit waits until no tab
+  has a turn, subagent or workflow running, then restarts.
+
 ## 0.1.0-beta.9 · 2026-12-11
 
 A start folder you can open from anywhere, uncommitted changes in the
