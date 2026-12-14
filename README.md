@@ -44,6 +44,10 @@ an update.
   untouched.
 - You remember what you asked. Each Claude tab lists your prompts under it.
   Click one to scroll back to where you asked it, or press ⌘P for the full text.
+- Sessions in the same repo don't work against each other. When one commits,
+  switches the branch, or finishes a turn in a shared checkout, Huckit tells
+  the others there, and a session waiting on you whose branch changed says
+  what that means for its work.
 - You pick up where you left off. Quit, restart or update, and your tabs come
   back with their Claude sessions resumed.
 - You can check Claude's work right there. ⌘O opens an editor in a new tab for
@@ -295,8 +299,8 @@ Preferences. Huckit backs the file up first, to
 `~/Library/Application Support/Huckit/claude-settings-backup.json`, keeps
 everything else in it as it was, and takes only its own hooks out again. The
 hooks do nothing outside a Huckit tab, and a Claude reads them when it
-starts. While they're there, Huckit leaves `--settings` off the sessions it
-starts.
+starts. While they're there, the `--settings` Huckit gives the sessions it
+starts leaves them out, and carries only the session news hooks.
 
 Esc stops a turn without firing Stop, so on its own the last hook would
 still say Claude is working. Claude records the interruption in the
@@ -313,6 +317,40 @@ restarts. Past eight sessions, the last line opens the overview (⌘B).
 
 Hooks also report the live session ID, which changes on `/clear`, so fork
 always forks what's on screen.
+
+**Session news.** When two or more Claudes work in one repo, Huckit passes
+on what each did to the others. It reads the branch and commit of every
+checkout they're in, and the remote's default branch, every three seconds,
+and keeps each turn's last message from the Stop hook. From those it writes
+short notes:
+
+- a branch got new commits (subjects and files), for every session in the repo;
+- a checkout was switched to another branch, or its branch was reset,
+  rebased or amended, for the sessions in that checkout;
+- `origin/main` moved, as after a merged PR, for every session in the repo;
+- a session finished a turn, and how it ended, for the others in its
+  checkout, who are editing the same files.
+
+A change is said to be by a session when it's the only one in that checkout
+in or just out of a turn; otherwise the note doesn't say who. A checkout
+whose HEAD is detached, as midway through a rebase, is left alone until it's
+back on a branch.
+
+Notes wait in `<data dir>/hooks/<tab>.inbox.json` until that tab's Claude
+takes a prompt (or a background task's notice) or finishes a tool call. Then
+a hook Huckit adds to every Claude it starts takes the file and gives Claude
+the notes as `additionalContext`, framed as news from Huckit, not requests
+from you. That starts no turn, so sessions can't set each other off. A
+subagent's tool calls don't take the notes. A tab keeps its latest eight.
+
+A switch or a rewrite under a session that's waiting for you is worth more
+than a note. If you haven't typed in that tab since its turn ended, it isn't
+asking you anything, and you aren't looking at it, Huckit pastes the news in
+and presses Enter. The message asks Claude not to change anything, only to
+tell you what the change means for its work. How that turn ends isn't
+passed on, and a session is woken at most once every five minutes.
+Otherwise the news waits for its next prompt. Turn this off in Preferences
+under **Session news**.
 
 **What you asked.** Each Claude tab in the sidebar has your prompts listed
 under it, one line each: the latest eight, with "⋯ N earlier" for the rest.
@@ -407,6 +445,7 @@ about 200 MB for each `claude` process it runs.
 | `src/render.rs` | Paints the grid. Box-drawing characters are drawn as lines |
 | `src/claude.rs` | Claude launch arguments, hook settings, reading hook state |
 | `src/prompts.rs` | Reads your prompts from a session transcript |
+| `src/relay.rs` | Session news: git changes and turn endings, who hears them, and each tab's inbox |
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs, the editor keymap, and folder grouping |
@@ -428,5 +467,6 @@ about 200 MB for each `claude` process it runs.
 - macOS only for now. The cwd and process lookups have Linux fallbacks, but nothing else has been tried there.
 - No splits, no search, and only basic IME support (committed text only).
 - The kitty keyboard protocol is off. Claude Code falls back to legacy key encoding, so Shift+Enter is sent as ESC CR.
+- A `claude` typed at a shell prompt reports its status with the hooks in Claude's own settings, but doesn't get session news, which comes through the `--settings` Huckit gives the sessions it starts.
 - Forking a `claude` you started by hand forks the folder's most recent conversation, which may not be the one in that tab. Sessions started with ⌘E always fork exactly.
 - New tabs run your full shell config. oh-my-zsh's update check can stop a tab at its `[Y/n]` prompt before Claude starts. Answer it, or set `DISABLE_AUTO_UPDATE=true`.

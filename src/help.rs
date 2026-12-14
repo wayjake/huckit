@@ -209,6 +209,15 @@ fn basics(ui: &mut egui::Ui) {
         own settings. The panel offers to add them when it sees one, and Preferences (⌘,) can add or remove \
         them. They do nothing outside Huckit, and a Claude reads them when it starts.",
     );
+    section(ui, "Session news");
+    para(
+        ui,
+        "When several Claudes work in one repo, Huckit tells each what the others did: commits, branch \
+        switches, merges on the remote, and how a turn ended in a shared checkout. Claude gets the news \
+        with its next prompt or tool call. A session waiting on you whose branch was switched or rewritten \
+        is told right away, unless you've typed there, and says what it means for its work. Turn it off in \
+        Preferences (⌘,).",
+    );
     section(ui, "Links");
     para(
         ui,
@@ -429,7 +438,7 @@ fn all_keys(ui: &mut egui::Ui) {
         ui,
         &[
             ("⌘B", "Overview: what's waiting on you (longest first), what's working, recent sessions, and each project. It also opens after 10 minutes away; change that in Preferences."),
-            ("⌘,", "Preferences: the editor's keys, update checks, and the overview."),
+            ("⌘,", "Preferences: the editor's keys, update checks, the overview, and session news."),
             ("⌘/", "This help."),
             ("⌘Q", "Quit. Your tabs come back next time."),
         ],

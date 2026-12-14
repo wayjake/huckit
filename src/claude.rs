@@ -10,6 +10,9 @@
 //! finished, or waiting on the user. PreToolUse says what it's doing right
 //! now, and Stop lists the background work (subagents, shells, monitors,
 //! loops) still going after its turn ends.
+//!
+//! Two more hooks, on a prompt and after each tool call, hand Claude the
+//! notes `relay` keeps for it: what the other sessions in its repo did.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -72,8 +75,9 @@ impl ClaudeLaunch {
         self.args_with(session, true)
     }
 
-    /// The same, adding our hooks with `--settings` or not. They're left out
-    /// while they're in the user's own settings, which every Claude reads.
+    /// The same, with our status hooks in `--settings` or not. They're left
+    /// out while they're in the user's own settings, which every Claude
+    /// reads. The inbox hooks always go in.
     pub fn args_with(&self, session: &str, hooks: bool) -> Vec<String> {
         let mut args: Vec<String> = match self {
             ClaudeLaunch::New | ClaudeLaunch::Worktree { .. } => vec!["--session-id".into(), session.into()],
@@ -97,10 +101,8 @@ impl ClaudeLaunch {
             args.push("--name".into());
             args.push(name.clone());
         }
-        if hooks {
-            args.push("--settings".into());
-            args.push(hook_settings());
-        }
+        args.push("--settings".into());
+        args.push(hook_settings(hooks));
         // Last, since its name is optional and would take the next argument.
         if let ClaudeLaunch::Worktree { name } = self {
             args.push("--worktree".into());
@@ -169,11 +171,45 @@ fn hook_command(event: &str) -> String {
     )
 }
 
-/// The `--settings` JSON that installs our status hooks.
-pub fn hook_settings() -> String {
+/// The events that deliver a tab's inbox (`relay`): a prompt, or a tool
+/// call finishing mid-turn.
+const INBOX_EVENTS: [&str; 2] = ["UserPromptSubmit", "PostToolUse"];
+
+/// The hook command that hands Claude its inbox. It takes the file with `mv`,
+/// so two Claudes, or two runs, can't both have it, and prints it as
+/// `additionalContext`; Huckit wrote it as a JSON string. A subagent's tool
+/// calls fire PostToolUse too, with an `agent_id`, and don't take it: the
+/// news is for the session itself. It always exits 0, so a missing inbox
+/// is no error.
+fn inbox_command(event: &str) -> String {
+    concat!(
+        r#"p=$(cat); [ -n "$HUCKIT_TAB_ID" ] && case "$CLAUDE_CODE_ENTRYPOINT" in sdk*) false;; esac"#,
+        r#" && case "$p" in *'"agent_id"'*) false;; esac"#,
+        r#" && f="$HUCKIT_HOOKS/$HUCKIT_TAB_ID.inbox.json" && mv "$f" "$f.$$" 2>/dev/null"#,
+        r#" && { printf '{"hookSpecificOutput":{"hookEventName":"EVENT","additionalContext":'; cat "$f.$$"; printf '}}'; rm -f "$f.$$"; }"#,
+        "; exit 0",
+    )
+    .replace("EVENT", event)
+}
+
+/// The `--settings` JSON for a Claude Huckit starts: the inbox hooks, and
+/// with `status` our status hooks too. Those are left out while they're in
+/// the user's own settings, which every Claude reads.
+pub fn hook_settings(status: bool) -> String {
     let mut hooks = serde_json::Map::new();
-    for (event, _) in EVENTS {
-        hooks.insert(event.to_string(), json!([{ "hooks": [{ "type": "command", "command": hook_command(event) }] }]));
+    if status {
+        for (event, _) in EVENTS {
+            hooks.insert(event.to_string(), json!([{ "hooks": [{ "type": "command", "command": hook_command(event) }] }]));
+        }
+    }
+    for event in INBOX_EVENTS {
+        let group = json!({ "hooks": [{ "type": "command", "command": inbox_command(event) }] });
+        match hooks.get_mut(event).and_then(Value::as_array_mut) {
+            Some(groups) => groups.push(group),
+            None => {
+                hooks.insert(event.to_string(), json!([group]));
+            }
+        }
     }
     json!({ "hooks": hooks }).to_string()
 }
@@ -306,6 +342,8 @@ pub struct HookState {
     pub background: Vec<Activity>,
     /// When that turn ended: the Stop the background list came from.
     pub stopped_at: Option<SystemTime>,
+    /// What Claude said last in that turn.
+    pub last_message: Option<String>,
     pub changed_at: SystemTime,
 }
 
@@ -426,6 +464,7 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         _ => Vec::new(),
     };
     let stopped_at = stop.map(|(.., at)| *at);
+    let last_message = stop.and_then(|(_, path, ..)| read(path).get("last_assistant_message").and_then(Value::as_str).map(str::to_string));
 
     Some(HookState {
         status,
@@ -437,6 +476,7 @@ pub fn read_hook_state(dir: &Path, tab: &str) -> Option<HookState> {
         activity,
         background,
         stopped_at,
+        last_message,
         changed_at,
     })
 }
@@ -455,6 +495,7 @@ pub fn clear_hook_state(dir: &Path, tab: &str) {
     for (event, _) in EVENTS {
         let _ = std::fs::remove_file(dir.join(format!("{tab}.{event}.json")));
     }
+    let _ = std::fs::remove_file(crate::relay::inbox_path(dir, tab));
 }
 
 /// Where Claude Code keeps a session's transcript: the cwd with every
@@ -474,12 +515,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_settings_flag_while_the_hooks_are_in_claudes_own() {
+    fn only_the_inbox_hooks_while_the_status_hooks_are_in_claudes_own() {
         let with = ClaudeLaunch::New.args_with("S", true);
-        assert!(with.contains(&"--settings".to_string()));
+        assert_eq!(with[..3], ["--session-id", "S", "--settings"]);
+        let v: Value = serde_json::from_str(&with[3]).unwrap();
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], hook_command("Stop"));
+        assert_eq!(v["hooks"]["PostToolUse"][1]["hooks"][0]["command"], inbox_command("PostToolUse"));
         let without = ClaudeLaunch::New.args_with("S", false);
-        assert_eq!(without, ["--session-id", "S"]);
-        assert!(!ClaudeLaunch::New.command_line_with("S", false).contains("--settings"));
+        assert_eq!(without[..3], ["--session-id", "S", "--settings"]);
+        let v: Value = serde_json::from_str(&without[3]).unwrap();
+        let events: Vec<&String> = v["hooks"].as_object().unwrap().keys().collect();
+        assert_eq!(events, ["UserPromptSubmit", "PostToolUse"]);
+        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], inbox_command("UserPromptSubmit"));
+    }
+
+    /// The inbox command in a shell: it hands over the inbox once, as
+    /// additionalContext, and not to a subagent, a `claude -p`, or a
+    /// Claude outside a tab.
+    #[test]
+    fn inbox_command_hands_over_the_inbox_once() {
+        let dir = std::env::temp_dir().join(format!("huckit-inbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = crate::relay::inbox_path(&dir, "a");
+        let run = |tab: Option<&str>, entry: &str, payload: &str| -> String {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(inbox_command("PostToolUse")).env_remove(TAB_ENV).env("CLAUDE_CODE_ENTRYPOINT", entry);
+            cmd.env(HOOKS_ENV, &dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            if let Some(tab) = tab {
+                cmd.env(TAB_ENV, tab);
+            }
+            let mut child = cmd.spawn().unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), payload.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let text = "News: “quotes” and \\ and\nnewlines, 'single' too";
+        std::fs::write(&inbox, serde_json::to_string(text).unwrap()).unwrap();
+        // Not for a subagent, a `claude -p`, or another tab's Claude.
+        assert_eq!(run(Some("a"), "cli", r#"{"agent_id":"x","tool_name":"Read"}"#), "");
+        assert_eq!(run(Some("a"), "sdk-cli", "{}"), "");
+        assert_eq!(run(Some("b"), "cli", "{}"), "");
+        assert_eq!(run(None, "cli", "{}"), "");
+        assert!(inbox.exists());
+        // A tool's output that mentions agent_id inside a string still takes it.
+        let out = run(Some("a"), "cli", r#"{"tool_response":"say \"agent_id\" here"}"#);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], text);
+        assert!(!inbox.exists());
+        // Once only.
+        assert_eq!(run(Some("a"), "cli", "{}"), "");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -595,7 +684,7 @@ mod tests {
         assert_eq!(args[..2], ["--resume", "A"]);
         assert_eq!(args.last().map(String::as_str), Some("Carry on"));
         let plain = ClaudeLaunch::Resume { session: "A".into(), prompt: None };
-        assert_eq!(plain.args("A").last().map(String::as_str), Some(hook_settings().as_str()));
+        assert_eq!(plain.args("A").last().map(String::as_str), Some(hook_settings(true).as_str()));
     }
 
     #[test]
@@ -633,10 +722,14 @@ mod tests {
 
     #[test]
     fn settings_are_valid_json_with_all_events() {
-        let v: Value = serde_json::from_str(&hook_settings()).unwrap();
+        let v: Value = serde_json::from_str(&hook_settings(true)).unwrap();
         for (event, _) in EVENTS {
             let cmd = v["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
             assert!(cmd.contains(&format!("$HUCKIT_TAB_ID.{event}.json")), "{cmd}");
+        }
+        for event in INBOX_EVENTS {
+            let cmd = v["hooks"][event][1]["hooks"][0]["command"].as_str().unwrap();
+            assert_eq!(cmd, inbox_command(event));
         }
     }
 

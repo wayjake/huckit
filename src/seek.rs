@@ -38,15 +38,37 @@ pub fn row_matches(row_text: &str, key: &str) -> bool {
 /// The rows that show conversation. Claude's input box sits at the bottom
 /// between two full-width rules, and shows `❯ ` too, so it's left out.
 pub fn content_end(rows: &[String]) -> usize {
-    let is_rule = |r: &String| {
-        let n = r.chars().filter(|c| *c == '─').count();
-        n >= 20 && n * 10 >= r.chars().count() * 9
-    };
     let rules: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| is_rule(r)).map(|(i, _)| i).collect();
     match rules.as_slice() {
         [.., above, below] if below - above <= 12 && rows.len() - below <= 8 => *above,
         _ => rows.len(),
     }
+}
+
+/// A full-width `─` rule, as above and below Claude's input box.
+pub fn is_rule(row: &str) -> bool {
+    let n = row.chars().filter(|c| *c == '─').count();
+    n >= 20 && n * 10 >= row.chars().count() * 9
+}
+
+/// Whether Claude's input box, at the bottom of the screen between two
+/// rules, is empty: nothing after its `❯ ` but spaces and the dim
+/// suggestion Claude shows there. None when there's no input box on screen,
+/// as while a menu or a permission prompt takes its place. Each cell is its
+/// character and whether it's dim.
+pub fn input_box_empty(rows: &[Vec<(char, bool)>]) -> Option<bool> {
+    let text: Vec<String> = rows.iter().map(|r| r.iter().map(|(c, _)| *c).collect::<String>().trim_end().to_string()).collect();
+    let rules: Vec<usize> = text.iter().enumerate().filter(|(_, r)| is_rule(r)).map(|(i, _)| i).collect();
+    let [.., above, below] = rules.as_slice() else { return None };
+    if below - above < 2 || below - above > 12 || rows.len() - below > 8 || !text[above + 1].starts_with('❯') {
+        return None;
+    }
+    let typed = rows[above + 1..*below]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| row.iter().skip(if i == 0 { 2 } else { 0 }))
+        .any(|(c, dim)| !c.is_whitespace() && !dim);
+    Some(!typed)
 }
 
 /// Where to go next.
@@ -91,6 +113,28 @@ pub fn look(rows: &[String], keys: &[String], target: usize) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_box_is_empty_with_only_a_suggestion() {
+        let row = |text: &str, dim_from: usize| -> Vec<(char, bool)> {
+            text.chars().enumerate().map(|(i, c)| (c, i >= dim_from)).collect()
+        };
+        let rule = row(&"─".repeat(40), 99);
+        let screen = |input: Vec<Vec<(char, bool)>>| {
+            let mut rows = vec![row("⏺ ok", 99), row("", 99), rule.clone()];
+            rows.extend(input);
+            rows.push(rule.clone());
+            rows.push(row("  repo | main", 99));
+            rows
+        };
+        assert_eq!(input_box_empty(&screen(vec![row("❯ ", 99)])), Some(true));
+        assert_eq!(input_box_empty(&screen(vec![row("❯ Try \"edit <file>\"", 2)])), Some(true));
+        assert_eq!(input_box_empty(&screen(vec![row("❯ half a draft", 99)])), Some(false));
+        assert_eq!(input_box_empty(&screen(vec![row("❯ ", 99), row("  second line", 99)])), Some(false));
+        // No box: a menu or a permission prompt.
+        assert_eq!(input_box_empty(&[row("❯ No, exit", 99), row("  Yes", 99)]), None);
+        assert_eq!(input_box_empty(&screen(vec![row("  Do you want to proceed?", 99)])), None);
+    }
 
     fn screen(rows: &[&str]) -> Vec<String> {
         rows.iter().map(|r| r.to_string()).collect()

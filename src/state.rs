@@ -72,6 +72,10 @@ pub struct Saved {
     /// from a folder. None means your home folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_folder: Option<PathBuf>,
+    /// Pass news between the Claude sessions in a repo (`relay`). None (an
+    /// older state file) means yes.
+    #[serde(default)]
+    pub session_news: Option<bool>,
     /// Whether the window was drawn light when this was saved. The editor (a
     /// separate process) can't see macOS's setting through the terminal, so
     /// on System it goes by this.
