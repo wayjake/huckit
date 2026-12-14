@@ -242,6 +242,23 @@ impl Session {
     }
 
     /// The visible screen as plain text, one line per row.
+    /// The screen's rows, each cell's character and whether it's drawn dim,
+    /// as Claude draws the suggestion in its empty input box.
+    pub fn screen_cells(&self) -> Vec<Vec<(char, bool)>> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        (0..grid.screen_lines())
+            .map(|line| {
+                let row = &grid[Line(line as i32)];
+                (0..grid.columns())
+                    .map(|c| &row[Column(c)])
+                    .filter(|cell| !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
+                    .map(|cell| (cell.c, cell.flags.contains(Flags::DIM)))
+                    .collect()
+            })
+            .collect()
+    }
+
     pub fn screen_text(&self) -> String {
         let term = self.term.lock();
         let grid = term.grid();

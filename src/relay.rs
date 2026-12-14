@@ -51,8 +51,11 @@ pub enum Change {
     /// New commits on the same branch: committed, pulled or merged. The
     /// newest few subjects, and the files they changed.
     Advanced { count: usize, subjects: Vec<String>, files: Vec<String>, more_files: usize },
+    /// The last commit was replaced by another on the same parent: an
+    /// amend.
+    Amended,
     /// The branch moved somewhere that doesn't contain where it was: a
-    /// reset, rebase or amend.
+    /// reset or rebase.
     Rewritten,
 }
 
@@ -91,6 +94,18 @@ pub fn read_upstream(repo: &Path) -> Option<Head> {
         .filter(|s| !s.is_empty() && s != "origin/HEAD")
         .unwrap_or_else(|| "origin/main".to_string());
     head_at(repo, &name, name.clone())
+}
+
+/// How `old` moved on to `new` in `dir`: on, or amended, or elsewhere.
+fn moved(dir: &Path, old: &str, new: &str) -> Change {
+    if let Some(change) = advanced(dir, old, new) {
+        return change;
+    }
+    let parent = |sha: &str| git(dir, &["rev-parse", "--verify", "-q", &format!("{sha}^")]);
+    match (parent(old), parent(new)) {
+        (Some(a), Some(b)) if a == b => Change::Amended,
+        _ => Change::Rewritten,
+    }
 }
 
 /// How `old` moved on to `new` in `dir`, if `new` contains it.
@@ -142,7 +157,7 @@ pub struct Scan {
 
 pub fn scan(checkouts: Vec<(PathBuf, Option<Head>)>, repos: Vec<(PathBuf, Option<Head>)>) -> Scan {
     let look = |dir: &Path, old: Option<Head>, new: Option<Head>| {
-        let change = new.as_ref().and_then(|n| classify(old.as_ref(), n, |a, b| advanced(dir, a, b)));
+        let change = new.as_ref().and_then(|n| classify(old.as_ref(), n, |a, b| Some(moved(dir, a, b))));
         // Detached for now: keep the last branch until it's back on one.
         (new.or(old), change)
     };
@@ -237,8 +252,11 @@ pub fn checkout_note(place: &str, actor: Option<&str>, head: &Head, change: &Cha
             s.push('.');
             s
         }
+        Change::Amended => {
+            format!("The last commit on branch {} in {place} was amended{by}. It's now {} {}.", head.branch, head.short(), quoted(&head.subject))
+        }
         Change::Rewritten => format!(
-            "Branch {} in {place} was reset, rebased or amended{by}. It's now at {} {}, which doesn't contain the commit it was at.",
+            "Branch {} in {place} was reset or rebased{by}. It's now at {} {}, which doesn't contain the commit it was at.",
             head.branch,
             head.short(),
             quoted(&head.subject)
@@ -250,7 +268,7 @@ pub fn checkout_note(place: &str, actor: Option<&str>, head: &Head, change: &Cha
 pub fn upstream_note(head: &Head, change: &Change) -> Option<String> {
     let (count, subjects) = match change {
         Change::Advanced { count, subjects, .. } => (count, subjects),
-        Change::Rewritten => {
+        Change::Rewritten | Change::Amended => {
             return Some(format!("{} was force-pushed. It's now at {} {}.", head.branch, head.short(), quoted(&head.subject)));
         }
         // The remote's default branch was renamed: nothing to act on.
@@ -283,21 +301,31 @@ pub fn turn_note(label: &str, message: &str) -> Option<String> {
     Some(format!("The session {}, in this same checkout, finished a turn. It ended with: {}", quoted(label), quoted(&text)))
 }
 
-/// Who hears about a change to `checkout`'s branch. A switch or a rewrite
-/// matters to the sessions in that checkout, whose files it changed. New
-/// commits go to the whole repo: another branch may touch the same files.
-/// The session that made the change, when we can tell, hears nothing.
+/// Who hears about a change to `checkout`'s branch. A switch, an amend or a
+/// rewrite matters to the sessions in that checkout, whose files it
+/// changed. New commits go to the whole repo: another branch may touch the
+/// same files.
+///
+/// The only session at work in that checkout probably made the change, and
+/// the note says so, but that's a guess: it could be you, in a shell. So
+/// it still hears about a switch or a rewrite, unattributed and without
+/// being woken. It doesn't hear about its own commits.
 pub fn route_checkout(peers: &[Peer], repo: &Path, checkout: &Path, head: &Head, change: &Change) -> Vec<Delivery> {
-    let there: Vec<&Peer> = peers.iter().filter(|p| p.checkout == checkout).collect();
-    let working: Vec<&&Peer> = there.iter().filter(|p| p.working).collect();
+    let working: Vec<&Peer> = peers.iter().filter(|p| p.checkout == checkout && p.working).collect();
     let actor = (working.len() == 1).then(|| working[0]);
-    let text = checkout_note(&place(repo, checkout), actor.map(|a| a.label.as_str()), head, change);
+    let place = place(repo, checkout);
+    let text = checkout_note(&place, actor.map(|a| a.label.as_str()), head, change);
     let urgent = is_urgent(change);
+    let commits = matches!(change, Change::Advanced { .. });
     peers
         .iter()
-        .filter(|p| if urgent { p.checkout == checkout } else { p.repo == repo })
-        .filter(|p| actor.is_none_or(|a| a.tab != p.tab))
-        .map(|p| Delivery { to: p.tab.clone(), text: text.clone(), urgent })
+        .filter(|p| if commits { p.repo == repo } else { p.checkout == checkout })
+        .filter_map(|p| match actor {
+            Some(a) if a.tab == p.tab => {
+                (!commits).then(|| Delivery { to: p.tab.clone(), text: checkout_note(&place, None, head, change), urgent: false })
+            }
+            _ => Some(Delivery { to: p.tab.clone(), text: text.clone(), urgent }),
+        })
         .collect()
 }
 
@@ -495,9 +523,12 @@ mod tests {
         ];
         let change = Change::Switched { from: "main".into() };
         let out = route_checkout(&peers, Path::new("/r"), Path::new("/r"), &head("fix", "abcdef123"), &change);
-        let to: Vec<&str> = out.iter().map(|d| d.to.as_str()).collect();
-        assert_eq!(to, ["b"]);
-        assert!(out[0].urgent);
+        let to: Vec<(&str, bool)> = out.iter().map(|d| (d.to.as_str(), d.urgent)).collect();
+        // The one at work there probably did it: it hears, but isn't woken
+        // or told it did it. It could have been you.
+        assert_eq!(to, [("a", false), ("b", true)]);
+        assert!(!out[0].text.contains("by the session"), "{}", out[0].text);
+        let out = &out[1..];
         assert!(out[0].text.contains("by the session “a label”"), "{}", out[0].text);
         assert!(out[0].text.contains("from branch main to fix, which is at abcdef1"), "{}", out[0].text);
         assert!(out[0].text.starts_with("The main checkout of r was switched"), "{}", out[0].text);
@@ -506,7 +537,12 @@ mod tests {
         let busy = [peer("a", "/r", "/r", true), peer("b", "/r", "/r", true)];
         let out = route_checkout(&busy, Path::new("/r"), Path::new("/r"), &head("fix", "abc"), &change);
         assert_eq!(out.len(), 2);
-        assert!(!out[0].text.contains("by the session"));
+        assert!(out.iter().all(|d| d.urgent && !d.text.contains("by the session")));
+
+        // An amend: a note for the checkout, no wake-up.
+        let out = route_checkout(&peers, Path::new("/r"), Path::new("/r"), &head("main", "abc"), &Change::Amended);
+        let to: Vec<(&str, bool)> = out.iter().map(|d| (d.to.as_str(), d.urgent)).collect();
+        assert_eq!(to, [("a", false), ("b", false)]);
     }
 
     #[test]
@@ -621,8 +657,13 @@ mod tests {
         let (_, h2, c) = scan(vec![(dir.clone(), Some(h1.clone()))], vec![]).heads.remove(0);
         assert_eq!(c, Some(Change::Advanced { count: 1, subjects: vec!["two".into()], files: vec!["b.txt".into()], more_files: 0 }));
 
+        run(&["commit", "-q", "--amend", "-m", "two, again"]);
+        let (_, h2, c) = scan(vec![(dir.clone(), h2)], vec![]).heads.remove(0);
+        assert_eq!(c, Some(Change::Amended));
+
         run(&["reset", "-q", "--hard", &h1.sha]);
         run(&["commit", "-q", "--allow-empty", "-m", "three"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "four"]);
         let (_, h3, c) = scan(vec![(dir.clone(), h2)], vec![]).heads.remove(0);
         assert_eq!(c, Some(Change::Rewritten));
 

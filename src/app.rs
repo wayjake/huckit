@@ -65,6 +65,10 @@ const RELAY_EVERY: Duration = Duration::from_secs(3);
 const RELAY_WORKING: Duration = Duration::from_secs(8);
 /// The least time between two wake-ups of one session.
 const WAKE_GAP: Duration = Duration::from_secs(5 * 60);
+/// A session that's been waiting longer than this isn't woken: you've left
+/// it, and waking it would reread its whole conversation. The news waits for
+/// its next prompt instead.
+const WAKE_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// How long after pasting a wake-up Huckit presses Enter, so the paste and
 /// the key don't reach Claude as one read.
 const WAKE_ENTER_AFTER: Duration = Duration::from_millis(300);
@@ -1037,16 +1041,19 @@ impl App {
     }
 
     /// Types a tab's news into its Claude and submits it, when that's safe:
-    /// Claude is waiting for you and not asking anything (Enter would answer
-    /// it), you haven't typed a draft there, you're not looking at it, and it
-    /// wasn't woken in the last `WAKE_GAP`. Otherwise the news waits in its
-    /// inbox for the next prompt or tool call.
+    /// Claude itself is in the foreground (not a shell or an editor it
+    /// opened), waiting for you since less than `WAKE_WITHIN` and not asking
+    /// anything (Enter would answer it), its input box is empty, you're not
+    /// looking at it, and it wasn't woken in the last `WAKE_GAP`. Otherwise
+    /// the news waits in its inbox for the next prompt or tool call.
     fn wake(&mut self, uuid: &str) {
         let looking = self.window_focused.then_some(self.active).flatten();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.uuid == uuid) else { return };
-        let waiting = matches!(tab.status, Some(AgentStatus::Done | AgentStatus::NeedsInput)) && !tab.asking;
+        let waiting = matches!(tab.status, Some(AgentStatus::Done | AgentStatus::NeedsInput))
+            && !tab.asking
+            && tab.waiting_since.is_some_and(|w| w.elapsed().unwrap_or_default() < WAKE_WITHIN);
         let mode = *tab.session.term.lock().mode();
-        if !tab.claude_live()
+        if !tab.claude_running
             || !waiting
             || tab.typed
             || tab.editor_running
@@ -1055,6 +1062,9 @@ impl App {
             || tab.woken_at.is_some_and(|at| at.elapsed() < WAKE_GAP)
             // Without bracketed paste, each line of it would be an Enter.
             || !mode.contains(TermMode::BRACKETED_PASTE)
+            // A draft can outlast `typed`: a background task's notice
+            // starts a turn without sending it.
+            || seek::input_box_empty(&tab.session.screen_cells()) != Some(true)
         {
             return;
         }
@@ -1077,7 +1087,7 @@ impl App {
                 continue;
             }
             tab.enter_at = None;
-            if tab.typed || !tab.claude_live() || tab.asking {
+            if tab.typed || !tab.claude_running || tab.asking {
                 tab.relay_turn = false;
                 continue;
             }
