@@ -252,8 +252,10 @@ pub fn clip(text: &str, max: usize) -> String {
 pub trait Store {
     /// Replaces this Mac's file.
     fn put(&self, device: &str, sealed: &[u8]) -> std::io::Result<()>;
-    /// Every Mac's file, this one's included, by device ID.
-    fn list(&self) -> Vec<(String, Vec<u8>)>;
+    /// Every Mac's file, this one's included, by device ID. An error means
+    /// the folder itself couldn't be opened; a file that can't be read is
+    /// left out.
+    fn list(&self) -> std::io::Result<Vec<(String, Vec<u8>)>>;
     /// How long a Mac can go unheard before it counts as lost. Generous
     /// for a folder, which some services sync every minute or two.
     fn lost_after(&self) -> Duration;
@@ -279,8 +281,8 @@ impl Store for Folder {
         std::fs::rename(&tmp, self.dir.join(format!("{device}.{EXTENSION}")))
     }
 
-    fn list(&self) -> Vec<(String, Vec<u8>)> {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+    fn list(&self) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+        let entries = std::fs::read_dir(&self.dir)?;
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -290,7 +292,7 @@ impl Store for Folder {
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        Ok(out)
     }
 
     fn lost_after(&self) -> Duration {
@@ -311,15 +313,40 @@ fn device_of(file_name: &str) -> Option<&str> {
 
 /// The other Macs, as far as their files can be read, and how many files
 /// couldn't be: made with another key, or not Huckit's.
+#[derive(Default)]
 pub struct Others {
     pub devices: Vec<Device>,
     pub unreadable: usize,
+    /// Why the folder itself couldn't be opened, if it couldn't. Then
+    /// there's nothing to list, and the sidebar says why.
+    pub blocked: Option<Blocked>,
+}
+
+/// Why the shared folder couldn't be opened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Blocked {
+    /// macOS didn't let Huckit in. iCloud Drive is one of the places it
+    /// guards, and it can keep refusing after an update re-signs the app.
+    Denied,
+    /// Anything else, in the system's words.
+    Other(String),
+}
+
+impl From<std::io::Error> for Blocked {
+    fn from(e: std::io::Error) -> Blocked {
+        // EPERM, which is what macOS's privacy checks give, and EACCES.
+        if e.kind() == std::io::ErrorKind::PermissionDenied { Blocked::Denied } else { Blocked::Other(e.to_string()) }
+    }
 }
 
 pub fn read_others(store: &dyn Store, key: &Key, own: &str) -> Others {
     let mut devices = Vec::new();
     let mut unreadable = 0;
-    for (id, bytes) in store.list() {
+    let files = match store.list() {
+        Ok(files) => files,
+        Err(e) => return Others { blocked: Some(e.into()), ..Others::default() },
+    };
+    for (id, bytes) in files {
         if id == own {
             continue;
         }
@@ -330,7 +357,7 @@ pub fn read_others(store: &dyn Store, key: &Key, own: &str) -> Others {
         }
     }
     devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-    Others { devices, unreadable }
+    Others { devices, unreadable, blocked: None }
 }
 
 pub fn write_own(store: &dyn Store, key: &Key, device: &Device) -> std::io::Result<()> {
@@ -531,7 +558,7 @@ impl Syncer {
             me: Device { id, name, beat: 0, presence: Presence::Online, sessions: Vec::new() },
             written: None,
             writing: None,
-            others: Others { devices: Vec::new(), unreadable: 0 },
+            others: Others::default(),
             last_read: None,
             reading: None,
             places: HashMap::new(),
@@ -928,6 +955,8 @@ mod tests {
         s.settle();
         assert!(s.error.is_some());
         assert!(!root.join("typo").exists());
+        // The read fails too, and says why, rather than listing no Macs.
+        assert!(matches!(s.others.blocked, Some(Blocked::Other(_))));
 
         std::fs::write(root.join("bad-key"), "not a key").unwrap();
         let s = Syncer::new(root.join("shared"), true, KeyHome::File(root.join("bad-key")), id, "Air".into());
@@ -935,6 +964,22 @@ mod tests {
         assert!(s.error.as_deref().is_some_and(|e| e.contains("key")));
         assert_eq!(std::fs::read_to_string(root.join("bad-key")).unwrap(), "not a key");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder Huckit isn't allowed into, as macOS's privacy checks leave
+    /// iCloud Drive: the read says it was refused, not that it's empty.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_folder_is_blocked_not_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("huckit-sync-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let others = read_others(&Folder { dir: dir.clone() }, &Key::generate(), "me");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(others.blocked, Some(Blocked::Denied));
+        assert!(others.devices.is_empty());
     }
 
     /// The real keychain, under a throwaway service name it deletes after.

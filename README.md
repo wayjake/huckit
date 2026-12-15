@@ -370,6 +370,13 @@ with "quit 3h ago". A Mac that stops without saying so (asleep, crashed, or
 offline) is dimmed after five minutes with "last seen 12m ago", and one not
 heard from in a week is left out.
 
+If Huckit can't open the folder, the sidebar says so instead of showing an
+empty list. For iCloud Drive that's usually macOS's privacy protection: turn
+on Huckit under System Settings → Privacy & Security → Full Disk Access, then
+quit and reopen Huckit. If it's already on there and still refused, the entry
+may be for an earlier build signed differently: remove it and add
+`/Applications/Huckit.app` again.
+
 The files are encrypted before they leave the Mac, with XAES-256-GCM:
 AES-256 in GCM mode, with a fresh random 192-bit nonce for every file. Each
 file is bound to its Mac's ID, so a file copied over another Mac's doesn't

@@ -225,7 +225,9 @@ fn basics(ui: &mut egui::Ui) {
         "Turn on Your other Macs in Preferences (⌘,) and the sidebar lists the Claude sessions open on \
         your other Macs: hover one for its branch, what you asked and what Claude said last. The Macs share \
         a folder, iCloud Drive's unless you pick another, and each one writes its own file there, encrypted \
-        with a key you copy from one Mac to the others. A Mac that quit or went quiet is dimmed.",
+        with a key you copy from one Mac to the others. A Mac that quit or went quiet is dimmed. If macOS \
+        won't let Huckit into iCloud Drive, the sidebar says so: turn Huckit on under Privacy & Security → \
+        Full Disk Access in System Settings, then quit and reopen it.",
     );
     section(ui, "Links");
     para(
