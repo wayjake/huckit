@@ -1,12 +1,14 @@
 // Writes the static logo files in public/ from app/brand/geometry.ts:
-//   favicon.svg, favicon.ico, apple-touch-icon.png, og.png and public/brand/*.svg.
+//   favicon.svg, favicon.ico, apple-touch-icon.png, og.png and public/brand/*.svg,
+//   and each blog post's social card, public/cards/<slug>.png.
 // The PNGs are rendered with headless Chrome, so this runs on a Mac with Chrome
 // installed (set CHROME to another binary if needed). The outputs are committed;
 // Vercel never runs this. Usage: npm run brand
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cardPath, longDate, POSTS } from "../app/blog/posts.ts";
 import { BAR, LEGS, LOCKUP_VIEWBOX, MARK_VIEWBOX, SPARKLE, WORD } from "../app/brand/geometry.ts";
 
 const LIME = "#CEF932";
@@ -129,15 +131,18 @@ writeFileSync(join(PUBLIC, "favicon.ico"), Buffer.concat([ico, png32]));
 // The social card: the hero's headline in Archivo beside the hero screenshot,
 // which runs off the right and bottom edges so the sidebar reads at card size.
 const ARCHIVO = new URL("../node_modules/@fontsource-variable/archivo/files/", import.meta.url).href;
+const MONO = new URL("../node_modules/@fontsource-variable/jetbrains-mono/files/", import.meta.url).href;
+const FONTS = `<style>
+    @font-face { font-family: Archivo; font-weight: 100 900; font-style: normal; src: url(${ARCHIVO}archivo-latin-wght-normal.woff2); }
+    @font-face { font-family: Archivo; font-weight: 100 900; font-style: italic; src: url(${ARCHIVO}archivo-latin-wght-italic.woff2); }
+    @font-face { font-family: Mono; font-weight: 100 800; src: url(${MONO}jetbrains-mono-latin-wght-normal.woff2); }
+  </style>`;
 const SHOT = new URL("../public/screenshots/Huckit-Multiple-Claude-Session-Management.png", import.meta.url).href;
 const og = render(
   "og",
   1200,
   630,
-  `<style>
-    @font-face { font-family: Archivo; font-weight: 100 900; font-style: normal; src: url(${ARCHIVO}archivo-latin-wght-normal.woff2); }
-    @font-face { font-family: Archivo; font-weight: 100 900; font-style: italic; src: url(${ARCHIVO}archivo-latin-wght-italic.woff2); }
-  </style>
+  `${FONTS}
   <div style="position:relative;width:1200px;height:630px;overflow:hidden;background:radial-gradient(90% 120% at 0% 0%, #1c1d19 0%, ${INK} 65%);font-family:Archivo,sans-serif">
     <div style="position:absolute;right:-180px;top:40px;width:820px;height:600px;border-radius:50%;background:rgb(206 249 50 / 0.09);filter:blur(80px)"></div>
     <img src="${SHOT}" style="position:absolute;left:560px;top:52px;width:800px;display:block">
@@ -150,5 +155,45 @@ const og = render(
 );
 writeFileSync(join(PUBLIC, "og.png"), og);
 
+// Each blog post's social card, for Slack, iMessage and the rest: the lockup,
+// the title and the date on the left. A title "Headline: the rest" is set as a
+// big headline with the rest under it in lime. The post's art, art/<slug>.png
+// (made by an image model, kept free of text), fills the right and fades into
+// the ink behind the words; a post without art gets the H, large and faint.
+const escape = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+mkdirSync(join(PUBLIC, "cards"), { recursive: true });
+for (const post of POSTS) {
+  const artFile = new URL(`../art/${post.slug}.png`, import.meta.url);
+  const art = existsSync(artFile)
+    ? `<img src="${artFile.href}" style="position:absolute;right:0;top:0;width:820px;height:630px;object-fit:cover;object-position:85% 50%;display:block">
+       <div style="position:absolute;right:0;top:0;width:820px;height:630px;background:linear-gradient(90deg, ${INK} 0%, rgb(13 13 11 / 0.9) 18%, rgb(13 13 11 / 0) 50%)"></div>`
+    : `<div style="position:absolute;right:-160px;top:0;width:820px;height:600px;border-radius:50%;background:rgb(206 249 50 / 0.08);filter:blur(80px)"></div>
+       ${svg(MARK_VIEWBOX, mark(LIME), ` height="720" style="position:absolute;right:-120px;top:-45px;opacity:0.07;display:block"`)}`;
+  const cut = post.title.indexOf(": ");
+  const [head, rest] = cut > 0 ? [post.title.slice(0, cut), post.title.slice(cut + 2)] : [post.title, ""];
+  const deck = rest && rest[0].toUpperCase() + rest.slice(1);
+  const card = render(
+    `card-${post.slug}`,
+    1200,
+    630,
+    `${FONTS}
+    <div style="position:relative;width:1200px;height:630px;overflow:hidden;background:radial-gradient(90% 120% at 0% 0%, #1c1d19 0%, ${INK} 65%);font-family:Archivo,sans-serif">
+      ${art}
+      <div style="position:absolute;left:68px;top:60px;bottom:60px;width:600px;display:flex;flex-direction:column;justify-content:space-between">
+        <div style="display:flex;align-items:center;gap:22px">
+          ${svg(LOCKUP_VIEWBOX, lockup(LIME, PAPER), ` width="200" style="display:block"`)}
+          <span style="font-family:Mono;font-size:20px;letter-spacing:0.2em;color:${LIME};text-transform:uppercase;padding-top:6px">Blog</span>
+        </div>
+        <div>
+          <div style="color:${PAPER};font-size:${head.length > 26 ? 66 : 84}px;line-height:0.96;font-weight:800;font-style:italic;letter-spacing:-0.025em">${escape(head)}</div>
+          ${deck ? `<div style="margin-top:22px;color:${LIME};font-size:36px;line-height:1.08;font-weight:800;font-style:italic;letter-spacing:-0.015em">${escape(deck)}</div>` : ""}
+        </div>
+        <div style="font-family:Mono;font-size:20px;color:#a3a49a">${longDate(post.date)} · ${post.minutes} min read · huckit.dev</div>
+      </div>
+    </div>`,
+  );
+  writeFileSync(join(PUBLIC, cardPath(post.slug)), card);
+}
+
 rmSync(work, { recursive: true, force: true });
-console.log(`wrote ${Object.keys(files).length + 3} files to ${PUBLIC}`);
+console.log(`wrote ${Object.keys(files).length + 3 + POSTS.length} files to ${PUBLIC}`);

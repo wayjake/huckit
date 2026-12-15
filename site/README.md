@@ -13,8 +13,10 @@ npm run build       # writes build/client/index.html and the static assets
 
 Posts live in `app/blog/`. To add one:
 
-1. Add its entry at the top of `POSTS` in `app/blog/posts.ts`: the slug (its address, `/blog/<slug>`), the title, a shorter `seoTitle` (under about 60 characters), a description (under about 155), the date and the minutes to read.
+1. Add its entry at the top of `POSTS` in `app/blog/posts.ts`: the slug (its address, `/blog/<slug>`), the title, a shorter `seoTitle` (under about 60 characters), a description (under about 155), the date, the minutes to read, and `imageAlt`, which describes its social card.
 2. Write its text as a component in `app/blog/<slug>.tsx`, and name it in `app/blog/bodies.ts`. Inside it, plain `<p>`, `<h2>`, `<ul>`, `<a>`, `<strong>` and `<em>` are styled by `.post` in `app/app.css`; `className="lede"` makes the opening paragraph larger.
+
+3. Run `npm run brand` to draw its social card, `public/cards/<slug>.png` (1200×630, what Slack and iMessage show for a link). A title written "Headline: the rest" is set as a big headline over the rest in lime. For art on the right, put a text-free picture at `art/<slug>.png` first, wider than tall; without one the card shows the H, large and faint. Commit both.
 
 `react-router.config.ts` prerenders every post in `POSTS`, and the sitemap lists them, so there's nothing else to change. `posts.ts` stays plain data because the build config imports it.
 
