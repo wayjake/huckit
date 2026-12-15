@@ -1025,22 +1025,29 @@ impl App {
         if !self.sync_on {
             return;
         }
-        let Some(folder) = self.sync_folder.clone().or_else(sync::icloud_folder) else { return };
+        // iCloud Drive's folder is made if it isn't there; one you picked
+        // has to be.
+        let (folder, make) = match &self.sync_folder {
+            Some(folder) => (folder.clone(), false),
+            None => match sync::icloud_folder() {
+                Some(folder) => (folder, true),
+                None => return,
+            },
+        };
         let id = self.sync_device.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
         // A test copy keeps its key in its own data folder, so it never
         // touches the real one in the keychain.
         let key_home = if state::custom_data_dir() {
             sync::KeyHome::File(state::data_dir().join("sync-key"))
         } else {
-            sync::KeyHome::Keychain
+            sync::KeyHome::Keychain(sync::KEYCHAIN_SERVICE)
         };
-        self.sync = Some(Syncer::new(folder, key_home, id, sync::computer_name()));
+        self.sync = Some(Syncer::new(folder, make, key_home, id, sync::computer_name()));
         self.mark_dirty();
     }
 
     /// This Mac's Claude sessions, as cards for the other Macs.
     fn sync_cards(&self, sync: &Syncer) -> (Vec<sync::Card>, Vec<PathBuf>) {
-        let now = sync::now_secs();
         let mut cards = Vec::new();
         let mut dirs = Vec::new();
         // Claude itself in the foreground: a Claude tab whose Claude never
@@ -1058,7 +1065,9 @@ impl App {
                 session,
                 name: tab.label(),
                 status,
-                since: tab.status_at.map(sync::secs).unwrap_or(now),
+                // Not "now" when unknown: that would change the card, and
+                // rewrite the file, every second.
+                since: tab.status_at.map(sync::secs).unwrap_or(0),
                 folder: state::tildify(&dir),
                 git: sync.place(&dir).cloned(),
                 first_prompt: prompts.first().map(|p| sync::clip(&p.text, 600)),
@@ -1585,6 +1594,7 @@ impl App {
                     paste: &mut self.sync_paste,
                     unreadable: self.sync.as_ref().map_or(0, |s| s.others.unreadable),
                     error: self.sync.as_ref().and_then(|s| s.error.clone()),
+                    no_folder: self.sync_on && self.sync.is_none(),
                 },
             ) {
                 prefs::Outcome::Open => {}
@@ -4165,7 +4175,9 @@ impl eframe::App for App {
                     egui::Panel::bottom("sidebar-fleet")
                         .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))
                         .show(ui, |ui| self.fleet(ui));
-                    if let Some(sync) = &self.sync {
+                    if let Some(sync) = &self.sync
+                        && sync_view::has_rows(&sync.others, sync.lost_after())
+                    {
                         let zoom = self.sidebar_zoom;
                         egui::Panel::bottom("sidebar-other-macs")
                             .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))

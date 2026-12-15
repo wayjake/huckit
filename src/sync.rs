@@ -41,6 +41,7 @@ pub const BEAT_EVERY: Duration = Duration::from_secs(60);
 pub const OLD_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// The key every Mac encrypts with. 256 bits from the system's random source.
+#[derive(Clone)]
 pub struct Key([u8; 32]);
 
 impl Key {
@@ -150,7 +151,8 @@ pub struct Card {
     /// The tab's name in the sidebar.
     pub name: String,
     pub status: CardStatus,
-    /// Since when it's been in that status, in seconds since 1970.
+    /// Since when it's been in that status, in seconds since 1970. 0 when
+    /// not known.
     pub since: u64,
     /// Where it runs on that Mac, with `~` for the home folder.
     pub folder: String,
@@ -257,13 +259,15 @@ pub trait Store {
     fn lost_after(&self) -> Duration;
 }
 
+#[derive(Clone)]
 pub struct Folder {
     pub dir: PathBuf,
 }
 
 impl Store for Folder {
     fn put(&self, device: &str, sealed: &[u8]) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        // The folder isn't made here: a mistyped one should fail, not
+        // appear. `Syncer::new` makes iCloud Drive's.
         // Write beside it, then rename over it, so the other Mac never
         // syncs half a file. A leading dot keeps `list` off the temporary.
         let tmp = self.dir.join(format!(".{device}.tmp"));
@@ -338,48 +342,66 @@ pub fn write_own(store: &dyn Store, key: &Key, device: &Device) -> std::io::Resu
 /// folder, a file in that folder, so test copies don't share the real key
 /// (or each other's).
 pub enum KeyHome {
-    Keychain,
+    /// A generic password in the login keychain, under this service name.
+    Keychain(&'static str),
     File(PathBuf),
 }
 
-const KEYCHAIN_SERVICE: &str = "Huckit session sync";
+pub const KEYCHAIN_SERVICE: &str = "Huckit session sync";
 const KEYCHAIN_ACCOUNT: &str = "key";
 
 impl KeyHome {
-    pub fn load(&self) -> Option<Key> {
-        match self {
-            KeyHome::File(path) => Key::from_code(&std::fs::read_to_string(path).ok()?),
-            KeyHome::Keychain => keychain_get(),
-        }
+    /// The key, None if there isn't one yet, or why it couldn't be read. A
+    /// key that's there but can't be read (a locked keychain, a denied
+    /// prompt) is an error, not "none": making a new one over it would
+    /// silently unpair this Mac.
+    pub fn load(&self) -> Result<Option<Key>, String> {
+        let code = match self {
+            KeyHome::File(path) => match std::fs::read_to_string(path) {
+                Ok(code) => code,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            },
+            KeyHome::Keychain(service) => match keychain_get(service)? {
+                Some(code) => code,
+                None => return Ok(None),
+            },
+        };
+        Key::from_code(&code).map(Some).ok_or_else(|| "The saved key isn't a Huckit key.".to_string())
     }
 
     pub fn save(&self, key: &Key) -> Result<(), String> {
         match self {
             KeyHome::File(path) => write_private(path, key.code().as_bytes()).map_err(|e| e.to_string()),
-            KeyHome::Keychain => keychain_set(key),
+            KeyHome::Keychain(service) => keychain_set(service, key),
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn keychain_get() -> Option<Key> {
-    let bytes = security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?;
-    Key::from_code(std::str::from_utf8(&bytes).ok()?)
+fn keychain_get(service: &str) -> Result<Option<String>, String> {
+    // errSecItemNotFound
+    const NOT_FOUND: i32 = -25300;
+    match security_framework::passwords::get_generic_password(service, KEYCHAIN_ACCOUNT) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "The saved key isn't text.".to_string()),
+        Err(e) if e.code() == NOT_FOUND => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn keychain_set(key: &Key) -> Result<(), String> {
-    security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, key.code().as_bytes())
+fn keychain_set(service: &str, key: &Key) -> Result<(), String> {
+    security_framework::passwords::set_generic_password(service, KEYCHAIN_ACCOUNT, key.code().as_bytes())
         .map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_get() -> Option<Key> {
-    None
+fn keychain_get(_service: &str) -> Result<Option<String>, String> {
+    Err("There's no keychain here.".into())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_set(_key: &Key) -> Result<(), String> {
+fn keychain_set(_service: &str, _key: &Key) -> Result<(), String> {
     Err("There's no keychain here.".into())
 }
 
@@ -417,7 +439,9 @@ pub fn icloud_folder() -> Option<PathBuf> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    // Without optional locks, so a read every 30 s never holds up a commit
+    // the session is making.
+    let out = Command::new("git").arg("--no-optional-locks").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
 }
 
@@ -458,8 +482,14 @@ pub struct Syncer {
     me: Device,
     /// The cards last written, and when.
     written: Option<(Vec<Card>, Instant)>,
+    /// A write on its thread, while it runs.
+    writing: Option<Receiver<std::io::Result<()>>>,
     pub others: Others,
     last_read: Option<Instant>,
+    /// A read of the other Macs' files on its thread, while it runs. The
+    /// folder can be slow: iCloud Drive may first have to download a file,
+    /// or macOS ask whether Huckit may use it.
+    reading: Option<Receiver<Others>>,
     places: HashMap<PathBuf, Place>,
     place_scan: Option<Receiver<Vec<(PathBuf, Option<Place>)>>>,
     last_place_scan: Option<Instant>,
@@ -470,26 +500,40 @@ pub struct Syncer {
 
 impl Syncer {
     /// Starts with this Mac's key, or makes one if it has none yet.
-    pub fn new(folder: PathBuf, key_home: KeyHome, id: String, name: String) -> Syncer {
+    /// `make_folder` makes the shared folder if it isn't there: for iCloud
+    /// Drive's, not for one you typed, where a typo should fail.
+    pub fn new(folder: PathBuf, make_folder: bool, key_home: KeyHome, id: String, name: String) -> Syncer {
         let mut error = None;
-        let key = key_home.load().or_else(|| {
-            let key = Key::generate();
-            match key_home.save(&key) {
-                Ok(()) => Some(key),
-                Err(e) => {
-                    error = Some(format!("Couldn't keep the key in the keychain: {e}"));
-                    None
+        let key = match key_home.load() {
+            Ok(Some(key)) => Some(key),
+            Ok(None) => {
+                let key = Key::generate();
+                match key_home.save(&key) {
+                    Ok(()) => Some(key),
+                    Err(e) => {
+                        error = Some(format!("Couldn't keep a new key: {e}"));
+                        None
+                    }
                 }
             }
-        });
+            Err(e) => {
+                error = Some(format!("Couldn't read this Mac's key: {e}"));
+                None
+            }
+        };
+        if make_folder && let Err(e) = std::fs::create_dir_all(&folder) {
+            error = Some(format!("Couldn't make the folder: {e}"));
+        }
         Syncer {
             store: Folder { dir: folder },
             key_home,
             key,
             me: Device { id, name, beat: 0, presence: Presence::Online, sessions: Vec::new() },
             written: None,
+            writing: None,
             others: Others { devices: Vec::new(), unreadable: 0 },
             last_read: None,
+            reading: None,
             places: HashMap::new(),
             place_scan: None,
             last_place_scan: None,
@@ -550,21 +594,71 @@ impl Syncer {
             self.place_scan = Some(rx);
         }
 
+        if let Some(rx) = &self.writing {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.error = result.err().map(|e| format!("Couldn't write to the folder: {e}"));
+                    self.writing = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.writing = None,
+            }
+        }
+        if let Some(rx) = &self.reading {
+            match rx.try_recv() {
+                Ok(others) => {
+                    self.others = others;
+                    self.reading = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.reading = None,
+            }
+        }
+
         let Some(key) = &self.key else { return };
         let changed = self.written.as_ref().is_none_or(|(c, _)| *c != cards);
         let beat = self.written.as_ref().is_none_or(|(_, at)| at.elapsed() >= BEAT_EVERY);
-        if changed || beat {
+        // One write at a time. A failed one waits for the next change or
+        // beat rather than retrying every poll.
+        if (changed || beat) && self.writing.is_none() {
             self.me.sessions = cards.clone();
             self.me.beat = now_secs();
             self.me.presence = Presence::Online;
-            // A failed write waits for the next beat rather than retrying
-            // every poll.
-            self.error = write_own(&self.store, key, &self.me).err().map(|e| format!("Couldn't write to the folder: {e}"));
+            match serde_json::to_vec(&self.me) {
+                Ok(plain) => {
+                    let sealed = seal(key, &self.me.id, &plain);
+                    let (store, id) = (self.store.clone(), self.me.id.clone());
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(store.put(&id, &sealed));
+                    });
+                    self.writing = Some(rx);
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            }
             self.written = Some((cards, Instant::now()));
         }
-        if self.last_read.is_none_or(|t| t.elapsed() >= READ_EVERY) {
+        if self.reading.is_none() && self.last_read.is_none_or(|t| t.elapsed() >= READ_EVERY) {
             self.last_read = Some(Instant::now());
-            self.others = read_others(&self.store, key, &self.me.id);
+            let (store, key, own) = (self.store.clone(), key.clone(), self.me.id.clone());
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_others(&store, &key, &own));
+            });
+            self.reading = Some(rx);
+        }
+    }
+
+    /// Waits for the writes and reads in flight. For tests.
+    #[cfg(test)]
+    fn settle(&mut self) {
+        if let Some(rx) = self.writing.take() {
+            self.error = rx.recv().ok().and_then(|r| r.err()).map(|e| e.to_string());
+        }
+        if let Some(rx) = self.reading.take()
+            && let Ok(others) = rx.recv()
+        {
+            self.others = others;
         }
     }
 
@@ -572,6 +666,10 @@ impl Syncer {
     /// rather than after `lost_after`.
     pub fn goodbye(&mut self) {
         let Some(key) = &self.key else { return };
+        // After any write in flight, so ours lands last.
+        if let Some(rx) = self.writing.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
         self.me.beat = now_secs();
         self.me.presence = Presence::Quit;
         let _ = write_own(&self.store, key, &self.me);
@@ -671,6 +769,7 @@ mod tests {
     fn folder_store_reads_the_others() {
         let dir = std::env::temp_dir().join(format!("huckit-sync-test-{}", uuid::Uuid::new_v4()));
         let store = Folder { dir: dir.clone() };
+        std::fs::create_dir_all(&dir).unwrap();
         let key = Key::generate();
         let a = "0a1b2c3d-0000-4000-8000-00000000000a";
         let b = "0a1b2c3d-0000-4000-8000-00000000000b";
@@ -711,6 +810,7 @@ mod tests {
     fn the_folder_never_holds_plain_text() {
         let dir = std::env::temp_dir().join(format!("huckit-sync-test-{}", uuid::Uuid::new_v4()));
         let store = Folder { dir: dir.clone() };
+        std::fs::create_dir_all(&dir).unwrap();
         let id = "0a1b2c3d-0000-4000-8000-00000000000a";
         let mut mine = device(id, "Air", 1, Presence::Online);
         mine.sessions.push(card("s1"));
@@ -728,16 +828,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("huckit-sync-test-{}", uuid::Uuid::new_v4()));
         let home = KeyHome::File(dir.join("sync-key"));
-        assert!(home.load().is_none());
+        assert!(home.load().unwrap().is_none());
         let key = Key::generate();
         home.save(&key).unwrap();
-        assert_eq!(home.load().unwrap().0, key.0);
+        assert_eq!(home.load().unwrap().unwrap().0, key.0);
         let mode = std::fs::metadata(dir.join("sync-key")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         // Saving another replaces it.
         let other = Key::generate();
         home.save(&other).unwrap();
-        assert_eq!(home.load().unwrap().0, other.0);
+        assert_eq!(home.load().unwrap().unwrap().0, other.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -749,36 +849,42 @@ mod tests {
         let shared = root.join("shared");
         let a_id = "0a1b2c3d-0000-4000-8000-00000000000a".to_string();
         let b_id = "0a1b2c3d-0000-4000-8000-00000000000b".to_string();
-        let mut a = Syncer::new(shared.clone(), KeyHome::File(root.join("a/sync-key")), a_id.clone(), "Air".into());
-        let mut b = Syncer::new(shared.clone(), KeyHome::File(root.join("b/sync-key")), b_id.clone(), "Studio".into());
+        let mut a = Syncer::new(shared.clone(), true, KeyHome::File(root.join("a/sync-key")), a_id.clone(), "Air".into());
+        let mut b = Syncer::new(shared.clone(), true, KeyHome::File(root.join("b/sync-key")), b_id.clone(), "Studio".into());
         assert!(a.error.is_none() && b.error.is_none());
         assert_ne!(a.key_code(), b.key_code());
 
         a.tick(vec![card("s1")], Vec::new());
+        a.settle();
         b.tick(vec![card("s2")], Vec::new());
+        b.settle();
         a.last_read = None;
         a.tick(vec![card("s1")], Vec::new());
+        a.settle();
         assert!(a.others.devices.is_empty());
         assert_eq!(a.others.unreadable, 1);
 
         // Paste A's key on B. B rewrites its file with it right away.
         b.set_key(Key::from_code(&a.key_code().unwrap()).unwrap()).unwrap();
         b.tick(vec![card("s2")], Vec::new());
+        b.settle();
         assert_eq!(b.others.devices.len(), 1);
         assert_eq!(b.others.devices[0].name, "Air");
         a.last_read = None;
         a.tick(vec![card("s1")], Vec::new());
+        a.settle();
         assert_eq!(a.others.unreadable, 0);
         let studio = &a.others.devices[0];
         assert_eq!((studio.id.as_str(), studio.presence), (b_id.as_str(), Presence::Online));
         assert_eq!(studio.sessions[0].session, "s2");
         // B kept the key: a restart reads it back.
-        assert_eq!(KeyHome::File(root.join("b/sync-key")).load().unwrap().0, a.key.as_ref().unwrap().0);
+        assert_eq!(KeyHome::File(root.join("b/sync-key")).load().unwrap().unwrap().0, a.key.as_ref().unwrap().0);
 
         // B quits: A sees it said goodbye.
         b.goodbye();
         a.last_read = None;
         a.tick(vec![card("s1")], Vec::new());
+        a.settle();
         assert_eq!(a.others.devices[0].presence, Presence::Quit);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -787,24 +893,68 @@ mod tests {
     fn writes_on_change_and_on_the_beat() {
         let root = std::env::temp_dir().join(format!("huckit-sync-test-{}", uuid::Uuid::new_v4()));
         let id = "0a1b2c3d-0000-4000-8000-00000000000a".to_string();
-        let mut s = Syncer::new(root.join("shared"), KeyHome::File(root.join("sync-key")), id.clone(), "Air".into());
+        let mut s = Syncer::new(root.join("shared"), true, KeyHome::File(root.join("sync-key")), id.clone(), "Air".into());
         let file = root.join("shared").join(format!("{id}.huckit"));
         s.tick(vec![card("s1")], Vec::new());
+        s.settle();
         let first = std::fs::read(&file).unwrap();
         // Nothing changed and no beat due: not written again.
         s.tick(vec![card("s1")], Vec::new());
+        s.settle();
         assert_eq!(std::fs::read(&file).unwrap(), first);
         // A card changed: written.
         let mut changed = card("s1");
         changed.status = CardStatus::Working;
         s.tick(vec![changed.clone()], Vec::new());
+        s.settle();
         let second = std::fs::read(&file).unwrap();
         assert_ne!(second, first);
         // The beat comes due: written again with nothing changed.
         s.written.as_mut().unwrap().1 -= BEAT_EVERY;
         s.tick(vec![changed], Vec::new());
+        s.settle();
         assert_ne!(std::fs::read(&file).unwrap(), second);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder that isn't there isn't made: the write fails and says so.
+    /// A corrupt key is an error, and isn't replaced with a new one.
+    #[test]
+    fn missing_folder_and_bad_key_are_errors() {
+        let root = std::env::temp_dir().join(format!("huckit-sync-test-{}", uuid::Uuid::new_v4()));
+        let id = "0a1b2c3d-0000-4000-8000-00000000000a".to_string();
+        let mut s = Syncer::new(root.join("typo"), false, KeyHome::File(root.join("sync-key")), id.clone(), "Air".into());
+        s.tick(vec![card("s1")], Vec::new());
+        s.settle();
+        assert!(s.error.is_some());
+        assert!(!root.join("typo").exists());
+
+        std::fs::write(root.join("bad-key"), "not a key").unwrap();
+        let s = Syncer::new(root.join("shared"), true, KeyHome::File(root.join("bad-key")), id, "Air".into());
+        assert!(s.key.is_none());
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("key")));
+        assert_eq!(std::fs::read_to_string(root.join("bad-key")).unwrap(), "not a key");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The real keychain, under a throwaway service name it deletes after.
+    /// Ignored because it writes to your login keychain:
+    /// `cargo test keychain_round_trip -- --ignored`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn keychain_round_trip() {
+        let service: &'static str = Box::leak(format!("Huckit session sync test {}", uuid::Uuid::new_v4()).into_boxed_str());
+        let home = KeyHome::Keychain(service);
+        assert!(home.load().unwrap().is_none());
+        let key = Key::generate();
+        home.save(&key).unwrap();
+        assert_eq!(home.load().unwrap().unwrap().0, key.0);
+        let other = Key::generate();
+        home.save(&other).unwrap();
+        assert_eq!(home.load().unwrap().unwrap().0, other.0);
+        security_framework::passwords::delete_generic_password(service, KEYCHAIN_ACCOUNT).unwrap();
+        assert!(home.load().unwrap().is_none());
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct SyncPrefs<'a> {
     /// Other Macs' files that this Mac's key can't open.
     pub unreadable: usize,
     pub error: Option<String>,
+    /// It's on, but there's no folder: iCloud Drive is off and none was
+    /// picked.
+    pub no_folder: bool,
 }
 
 pub enum Outcome {
@@ -276,10 +279,19 @@ fn sync_section(ui: &mut egui::Ui, sync: SyncPrefs) -> Option<Outcome> {
     let field = ui.add(egui::TextEdit::singleline(sync.folder).hint_text(hint).desired_width(f32::INFINITY));
     let typed = sync.folder.trim();
     let path = (!typed.is_empty()).then(|| crate::state::expand_tilde(typed));
-    if field.changed() {
+    // Only a folder that's there, so typing a path doesn't start syncing
+    // to every partial one on the way.
+    let usable = path.as_ref().is_none_or(|p| p.is_dir());
+    if field.changed() && usable {
         outcome = Some(Outcome::SyncFolder(path));
     }
-    help(ui, "Empty is a Huckit folder in iCloud Drive. Every Mac needs the same folder.");
+    if !usable {
+        ui.label(RichText::new("That isn't a folder yet. Make it first, or pick one your Macs share.").size(12.0).color(theme::needs_input()));
+    } else if sync.no_folder {
+        ui.label(RichText::new("iCloud Drive is off on this Mac, so pick a folder your Macs share.").size(12.0).color(theme::needs_input()));
+    } else {
+        help(ui, "Empty is a Huckit folder in iCloud Drive. Every Mac needs the same folder.");
+    }
 
     ui.add_space(8.0);
     ui.label(RichText::new("Key").size(13.0).color(theme::text()));

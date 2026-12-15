@@ -54,18 +54,21 @@ pub fn tooltip(device: &Device, card: &Card) -> String {
     tip
 }
 
+/// The Macs to list, and how each is doing. A Mac not heard from in a week
+/// is left out.
+fn listed(others: &Others, now: u64, lost_after: Duration) -> Vec<(&Device, Seen)> {
+    others.devices.iter().map(|d| (d, Seen::of(d, now, lost_after))).filter(|(_, seen)| *seen != Seen::Old).collect()
+}
+
+/// Whether there's anything to draw, so an empty list takes no room.
+pub fn has_rows(others: &Others, lost_after: Duration) -> bool {
+    others.unreadable > 0 || !listed(others, crate::sync::now_secs(), lost_after).is_empty()
+}
+
 pub fn show(ui: &mut egui::Ui, others: &Others, lost_after: Duration, zoom: f32) {
     let s = |v: f32| (v * zoom * 8.0).round() / 8.0;
     let now = crate::sync::now_secs();
-    let devices: Vec<(&Device, Seen)> = others
-        .devices
-        .iter()
-        .map(|d| (d, Seen::of(d, now, lost_after)))
-        .filter(|(_, seen)| *seen != Seen::Old)
-        .collect();
-    if devices.is_empty() && others.unreadable == 0 {
-        return;
-    }
+    let devices = listed(others, now, lost_after);
     let width = ui.available_width();
     let painter = ui.painter().clone();
     let top = ui.cursor().top();
