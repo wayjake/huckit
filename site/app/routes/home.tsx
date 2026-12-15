@@ -106,6 +106,13 @@ function Hero() {
           folder, show you which Claude needs you, and fork into a new tab with one key, so going fast never means
           losing track.
         </p>
+        <p className="mt-3 text-sm text-dim">
+          Why the name?{" "}
+          <a href="#name" className="text-lime underline decoration-lime/40 underline-offset-4 hover:decoration-lime">
+            Huck it
+          </a>
+          .
+        </p>
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
           <a
             href={DMG_URL}
@@ -186,16 +193,18 @@ function Name() {
         <div className="max-w-2xl">
           <p className="mb-3 font-mono text-xs tracking-[0.2em] text-lime uppercase">The name</p>
           <h2 className="text-4xl leading-[1.02] font-extrabold tracking-tight italic sm:text-5xl">
-            Huck it: send it as far as it'll go.
+            Huck it <span className="font-mono text-2xl font-normal not-italic text-dim sm:text-3xl">(v.)</span>:{" "}
+            <span className="text-lime">floor it and hit the jump.</span>
           </h2>
           <p className="mt-5 text-lg text-mute">
-            In off-road, to huck it is to point a truck or a dune buggy at a jump and launch it. From the stands it
-            looks reckless. From the driver's seat it isn't: the drivers who go farthest are strapped into racing
-            harnesses, running long-travel suspension, and know where they'll land.
+            It's redneck for driving real fast off a jump in a truck. You point it at the biggest dirt ramp around, keep
+            your foot in it, and all four wheels leave the ground. Nobody hucks it in reverse. The only way is forward,
+            and it's a whole lot of fun.
           </p>
           <p className="mt-5 text-lg text-mute">
-            Running Claude Code feels like that now: six sessions, four repos, a worktree for the wild idea. Huckit
-            doesn't slow Claude down or drive for you. It's the gear that keeps you in control while it runs.
+            That's what running Claude Code feels like now: six sessions, four repos, a worktree for the wild idea.
+            Huckit is built for driving like that. Keep your foot down, and it keeps every Claude where you can see it,
+            so you land clean and go again.
           </p>
         </div>
         <ul className="divide-y divide-line self-center rounded-2xl border border-line bg-ink-2">
