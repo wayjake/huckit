@@ -165,8 +165,8 @@ mkdirSync(join(PUBLIC, "cards"), { recursive: true });
 for (const post of POSTS) {
   const artFile = new URL(`../art/${post.slug}.png`, import.meta.url);
   const art = existsSync(artFile)
-    ? `<img src="${artFile.href}" style="position:absolute;right:0;top:0;width:760px;height:630px;object-fit:cover;display:block">
-       <div style="position:absolute;right:0;top:0;width:760px;height:630px;background:linear-gradient(90deg, ${INK} 0%, rgb(13 13 11 / 0.85) 22%, rgb(13 13 11 / 0) 60%)"></div>`
+    ? `<img src="${artFile.href}" style="position:absolute;right:0;top:0;width:820px;height:630px;object-fit:cover;object-position:85% 50%;display:block">
+       <div style="position:absolute;right:0;top:0;width:820px;height:630px;background:linear-gradient(90deg, ${INK} 0%, rgb(13 13 11 / 0.9) 18%, rgb(13 13 11 / 0) 50%)"></div>`
     : `<div style="position:absolute;right:-160px;top:0;width:820px;height:600px;border-radius:50%;background:rgb(206 249 50 / 0.08);filter:blur(80px)"></div>
        ${svg(MARK_VIEWBOX, mark(LIME), ` height="720" style="position:absolute;right:-120px;top:-45px;opacity:0.07;display:block"`)}`;
   const cut = post.title.indexOf(": ");
