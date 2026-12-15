@@ -14,7 +14,15 @@ export type Post = {
   /** YYYY-MM-DD. */
   date: string;
   minutes: number;
+  /**
+   * Describes the social card, public/cards/<slug>.png, which `npm run brand`
+   * draws from the title and the post's art in art/<slug>.png, if there is one.
+   */
+  imageAlt: string;
 };
+
+/** The post's social card, as `npm run brand` writes it under public/. */
+export const cardPath = (slug: string) => `/cards/${slug}.png`;
 
 export const POSTS: Post[] = [
   {
@@ -25,6 +33,7 @@ export const POSTS: Post[] = [
       "AI is finding weaknesses in some encryption. What was announced, what it touches, how public-key crypto is being fixed, and when your app needs it.",
     date: "2026-12-15",
     minutes: 9,
+    imageAlt: "The Huckit blog: Encryption after AI. What broke, what didn't, and what we're doing about it.",
   },
 ];
 

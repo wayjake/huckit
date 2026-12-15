@@ -1,6 +1,6 @@
 import type { Route } from "./+types/blog-post";
 import { BODIES } from "~/blog/bodies";
-import { longDate, POSTS } from "~/blog/posts";
+import { cardPath, longDate, POSTS } from "~/blog/posts";
 import { Footer, Nav } from "~/components/SiteChrome";
 
 // Posts are prerendered from POSTS (react-router.config.ts), with no loader:
@@ -13,7 +13,7 @@ export function meta({ params }: Route.MetaArgs) {
   const post = find(params.slug);
   if (!post) return [{ title: "Not found · Huckit" }];
   const url = `${__SITE_URL__}/blog/${post.slug}`;
-  const image = `${__SITE_URL__}/og.png`;
+  const image = `${__SITE_URL__}${cardPath(post.slug)}`;
   return [
     { title: post.seoTitle },
     { name: "description", content: post.description },
@@ -23,12 +23,16 @@ export function meta({ params }: Route.MetaArgs) {
     { property: "og:title", content: post.title },
     { property: "og:description", content: post.description },
     { property: "og:image", content: image },
+    { property: "og:image:width", content: "1200" },
+    { property: "og:image:height", content: "630" },
+    { property: "og:image:alt", content: post.imageAlt },
     { property: "article:published_time", content: post.date },
     ...(__SITE_URL__ ? [{ property: "og:url", content: url }] : []),
     { name: "twitter:card", content: "summary_large_image" },
     { name: "twitter:title", content: post.title },
     { name: "twitter:description", content: post.description },
     { name: "twitter:image", content: image },
+    { name: "twitter:image:alt", content: post.imageAlt },
     {
       "script:ld+json": {
         "@context": "https://schema.org",
