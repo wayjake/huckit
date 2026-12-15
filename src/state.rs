@@ -53,6 +53,9 @@ pub struct Saved {
     /// header.
     #[serde(default)]
     pub fleet_folded: bool,
+    /// Desk mode (⌘\): no sidebar, and the pane drawn as a window.
+    #[serde(default)]
+    pub desk: bool,
     /// You said no to adding our hooks to Claude's own settings, so the fleet
     /// panel doesn't ask again. Preferences can still add them.
     #[serde(default)]
