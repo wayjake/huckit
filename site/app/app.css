@@ -81,6 +81,73 @@
   white-space: nowrap;
 }
 
+/* A blog post's text (app/blog/*.tsx). No typography plugin: just these. */
+.post {
+  font-size: 1.125rem;
+  line-height: 1.75;
+  color: rgb(244 244 238 / 0.86);
+}
+.post > * + * {
+  margin-top: 1.25em;
+}
+.post .lede {
+  font-size: 1.3rem;
+  line-height: 1.6;
+  color: var(--color-paper);
+}
+.post h2 {
+  margin-top: 2.4em;
+  font-size: 1.75rem;
+  line-height: 1.15;
+  font-weight: 800;
+  font-style: italic;
+  letter-spacing: -0.01em;
+  color: var(--color-paper);
+}
+.post h2 + * {
+  margin-top: 0.8em;
+}
+.post strong {
+  color: var(--color-paper);
+  font-weight: 700;
+}
+.post a {
+  color: var(--color-lime);
+  text-decoration: underline;
+  text-decoration-color: rgb(206 249 50 / 0.35);
+  text-underline-offset: 3px;
+}
+.post a:hover {
+  text-decoration-color: var(--color-lime);
+}
+.post ul {
+  padding-left: 1.25em;
+  list-style: none;
+}
+.post li {
+  position: relative;
+}
+.post li + li {
+  margin-top: 0.6em;
+}
+.post li::before {
+  content: "";
+  position: absolute;
+  left: -1.1em;
+  top: 0.72em;
+  width: 0.4em;
+  height: 0.4em;
+  border-radius: 9999px;
+  background: var(--color-lime);
+}
+.post .sources {
+  font-size: 0.95rem;
+  color: var(--color-mute);
+}
+.post .sources li::before {
+  background: var(--color-dim);
+}
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after {
