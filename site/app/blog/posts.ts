@@ -22,9 +22,9 @@ export const POSTS: Post[] = [
     title: "Encryption after AI: what broke, what didn't, and what we're doing about it",
     seoTitle: "Encryption after AI, and how Huckit approaches it",
     description:
-      "AI is finding weaknesses in some encryption. What was announced in December 2026, what it does and doesn't touch, and how Huckit is built around it.",
+      "AI is finding weaknesses in some encryption. What was announced, what it touches, how public-key crypto is being fixed, and when your app needs it.",
     date: "2026-12-15",
-    minutes: 7,
+    minutes: 9,
   },
 ];
 
