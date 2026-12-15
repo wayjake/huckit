@@ -2082,10 +2082,11 @@ impl App {
         if let Some(sync) = &self.sync {
             let now = sync::now_secs();
             out.push_str(&format!(
-                "=== sync folder={} device={:?} unreadable={} error={:?}\n",
+                "=== sync folder={} device={:?} unreadable={} blocked={:?} error={:?}\n",
                 sync.folder().display(),
                 self.sync_device,
                 sync.others.unreadable,
+                sync.others.blocked,
                 sync.error
             ));
             for d in &sync.others.devices {

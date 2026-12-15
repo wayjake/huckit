@@ -8,7 +8,7 @@ use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Sense, Strok
 
 use crate::overview;
 use crate::render;
-use crate::sync::{Card, CardStatus, Device, Others, Seen};
+use crate::sync::{Blocked, Card, CardStatus, Device, Others, Seen};
 use crate::theme;
 
 /// Sessions listed per Mac before the rest are counted.
@@ -54,6 +54,19 @@ pub fn tooltip(device: &Device, card: &Card) -> String {
     tip
 }
 
+/// What the sidebar says when the shared folder can't be opened, which
+/// would otherwise look like no other Mac has any sessions.
+pub fn blocked_note(blocked: &Blocked) -> String {
+    let what = "Can't open the shared folder, so your other Macs don't show here and don't see this one.";
+    match blocked {
+        Blocked::Denied => format!(
+            "{what} macOS hasn't let Huckit in: in System Settings → Privacy & Security → Full Disk Access, \
+            turn on Huckit (or remove it and add it again), then quit and reopen Huckit."
+        ),
+        Blocked::Other(e) => format!("{what} {e}. Preferences (⌘,) shows which folder it is."),
+    }
+}
+
 /// The Macs to list, and how each is doing. A Mac not heard from in a week
 /// is left out.
 fn listed(others: &Others, now: u64, lost_after: Duration) -> Vec<(&Device, Seen)> {
@@ -62,7 +75,7 @@ fn listed(others: &Others, now: u64, lost_after: Duration) -> Vec<(&Device, Seen
 
 /// Whether there's anything to draw, so an empty list takes no room.
 pub fn has_rows(others: &Others, lost_after: Duration) -> bool {
-    others.unreadable > 0 || !listed(others, crate::sync::now_secs(), lost_after).is_empty()
+    others.blocked.is_some() || others.unreadable > 0 || !listed(others, crate::sync::now_secs(), lost_after).is_empty()
 }
 
 pub fn show(ui: &mut egui::Ui, others: &Others, lost_after: Duration, zoom: f32) {
@@ -76,6 +89,11 @@ pub fn show(ui: &mut egui::Ui, others: &Others, lost_after: Duration, zoom: f32)
     ui.add_space(s(4.0));
 
     let bold = FontId::new(s(10.5), FontFamily::Name(render::BOLD_FAMILY.into()));
+    if let Some(blocked) = &others.blocked {
+        ui.label(egui::RichText::new("YOUR OTHER MACS").font(bold.clone()).color(theme::soft()));
+        ui.add(egui::Label::new(egui::RichText::new(blocked_note(blocked)).size(s(10.5)).color(theme::muted())).wrap());
+        ui.add_space(s(4.0));
+    }
     for (device, seen) in devices {
         // A Mac we're not hearing from is drawn at half strength.
         let dim = |c: Color32| if seen.live() { c } else { c.gamma_multiply(0.45) };
@@ -156,6 +174,16 @@ mod tests {
         assert_eq!(presence(Seen::Quit, Duration::from_secs(3 * 3600)), "quit 3h ago");
         assert_eq!(presence(Seen::Lost, Duration::from_secs(12 * 60)), "last seen 12m ago");
         assert_eq!(presence(Seen::Asleep, Duration::from_secs(10)), "asleep since just now");
+    }
+
+    #[test]
+    fn a_folder_macos_refuses_says_how_to_allow_it() {
+        let note = blocked_note(&Blocked::Denied);
+        assert!(note.contains("Full Disk Access"), "{note}");
+        assert!(note.contains("quit and reopen"), "{note}");
+        let others = Others { blocked: Some(Blocked::Denied), ..Others::default() };
+        assert!(has_rows(&others, Duration::from_secs(300)));
+        assert!(blocked_note(&Blocked::Other("No such file or directory (os error 2)".into())).contains("No such file"));
     }
 
     #[test]
