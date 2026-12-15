@@ -20,6 +20,8 @@ mod seek;
 mod session;
 mod snapshot;
 mod state;
+mod sync;
+mod sync_view;
 mod theme;
 mod update;
 mod worktree;

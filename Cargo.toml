@@ -16,6 +16,7 @@ unicode-width = "0.2"
 uuid = { version = "1.29.3", features = ["v4"] }
 # The version eframe uses, for macOS event-loop options it doesn't expose.
 winit = "0.30.13"
+xaes-256-gcm = { version = "0.1.0", features = ["zeroize"] }
 
 # Optimize dependencies even in debug builds. The terminal parser and renderer
 # are too slow unoptimized, but our own crate stays fast to rebuild.
@@ -26,3 +27,6 @@ opt-level = 2
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

@@ -35,6 +35,8 @@ use crate::render::{self, Metrics};
 use crate::seek;
 use crate::session::{self, Session, SpawnOptions, Waker};
 use crate::snapshot;
+use crate::sync::{self, Syncer};
+use crate::sync_view;
 use crate::state::{self, Appearance, Keymap, Saved, SavedTab};
 use crate::theme;
 use crate::update::{self, Phase, Updater};
@@ -157,6 +159,8 @@ struct Tab {
     woken_at: Option<Instant>,
     /// When to press Enter on a wake-up just pasted.
     enter_at: Option<Instant>,
+    /// What Claude said at the end of its latest turn, for your other Macs.
+    last_message: Option<String>,
 }
 
 impl Tab {
@@ -411,6 +415,17 @@ pub struct App {
     upstreams: HashMap<PathBuf, relay::Head>,
     relay_scan: Option<Receiver<relay::Scan>>,
     last_relay_scan: Instant,
+    /// Your other Macs' sessions, while that's on (Preferences).
+    sync: Option<Syncer>,
+    sync_on: bool,
+    /// The folder the Macs share. None is iCloud Drive's.
+    sync_folder: Option<PathBuf>,
+    /// This Mac's ID among them.
+    sync_device: Option<String>,
+    /// The shared folder's field in Preferences, as typed.
+    sync_folder_text: String,
+    /// The key field in Preferences, as pasted.
+    sync_paste: String,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -537,6 +552,12 @@ impl App {
             upstreams: HashMap::new(),
             relay_scan: None,
             last_relay_scan: Instant::now(),
+            sync: None,
+            sync_on: false,
+            sync_folder: None,
+            sync_device: None,
+            sync_folder_text: String::new(),
+            sync_paste: String::new(),
         };
 
         app.restore(saved);
@@ -568,6 +589,11 @@ impl App {
         self.caps_esc_pref = saved.caps_esc.unwrap_or(true);
         self.start_folder = saved.start_folder.clone();
         self.session_news = saved.session_news.unwrap_or(true);
+        self.sync_on = saved.sync;
+        self.sync_folder = saved.sync_folder.clone();
+        self.sync_folder_text = saved.sync_folder.as_deref().map(state::tildify).unwrap_or_default();
+        self.sync_device = saved.sync_device.clone();
+        self.start_sync();
         self.appearance = saved.appearance.unwrap_or_default();
         self.keymap = saved.keymap;
         self.intro_pick = saved.keymap.unwrap_or_default();
@@ -746,6 +772,7 @@ impl App {
             relay_turn: false,
             woken_at: None,
             enter_at: None,
+            last_message: None,
         });
         picker::remember(&mut self.recent_folders, &cwd_for_recent, RECENT_MAX);
         if !self.folder_order.contains(&group) {
@@ -987,6 +1014,78 @@ impl App {
             self.wake(&tab);
         }
         self.inboxes.sync();
+    }
+
+    /// Starts, restarts or stops listing your other Macs' sessions, after
+    /// it's turned on or off or its folder changed.
+    fn start_sync(&mut self) {
+        if let Some(mut old) = self.sync.take() {
+            old.goodbye();
+        }
+        if !self.sync_on {
+            return;
+        }
+        // iCloud Drive's folder is made if it isn't there; one you picked
+        // has to be.
+        let (folder, make) = match &self.sync_folder {
+            Some(folder) => (folder.clone(), false),
+            None => match sync::icloud_folder() {
+                Some(folder) => (folder, true),
+                None => return,
+            },
+        };
+        let id = self.sync_device.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
+        // A test copy keeps its key in its own data folder, so it never
+        // touches the real one in the keychain.
+        let key_home = if state::custom_data_dir() {
+            sync::KeyHome::File(state::data_dir().join("sync-key"))
+        } else {
+            sync::KeyHome::Keychain(sync::KEYCHAIN_SERVICE)
+        };
+        self.sync = Some(Syncer::new(folder, make, key_home, id, sync::computer_name()));
+        self.mark_dirty();
+    }
+
+    /// This Mac's Claude sessions, as cards for the other Macs.
+    fn sync_cards(&self, sync: &Syncer) -> (Vec<sync::Card>, Vec<PathBuf>) {
+        let mut cards = Vec::new();
+        let mut dirs = Vec::new();
+        // Claude itself in the foreground: a Claude tab whose Claude never
+        // started, or has handed back to the shell, has nothing to carry on.
+        for tab in self.tabs.iter().filter(|t| t.claude_live() && t.claude_running) {
+            let Some(session) = tab.claude_session.clone() else { continue };
+            let dir = tab.here().to_path_buf();
+            let prompts = self.prompt_logs.get(&tab.id).map(|l| l.prompts.as_slice()).unwrap_or_default();
+            let status = match tab.status {
+                Some(AgentStatus::Busy) => sync::CardStatus::Working,
+                Some(AgentStatus::Done | AgentStatus::NeedsInput) => sync::CardStatus::Waiting,
+                _ => sync::CardStatus::Idle,
+            };
+            cards.push(sync::Card {
+                session,
+                name: tab.label(),
+                status,
+                // Not "now" when unknown: that would change the card, and
+                // rewrite the file, every second.
+                since: tab.status_at.map(sync::secs).unwrap_or(0),
+                folder: state::tildify(&dir),
+                git: sync.place(&dir).cloned(),
+                first_prompt: prompts.first().map(|p| sync::clip(&p.text, 600)),
+                prompts: prompts[prompts.len().saturating_sub(3)..].iter().map(|p| sync::clip(&p.text, 400)).collect(),
+                last_message: tab.last_message.as_deref().map(|m| sync::clip(m, 1500)),
+            });
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        (cards, dirs)
+    }
+
+    fn sync_tick(&mut self) {
+        let Some(mut sync) = self.sync.take() else { return };
+        let (cards, dirs) = self.sync_cards(&sync);
+        sync.tick(cards, dirs);
+        self.sync = Some(sync);
     }
 
     /// Every live Claude, as session news sees it.
@@ -1488,6 +1587,15 @@ impl App {
                 self.user_hooks,
                 self.session_news,
                 &mut self.start_folder_text,
+                prefs::SyncPrefs {
+                    on: self.sync_on,
+                    folder: &mut self.sync_folder_text,
+                    default_folder: sync::icloud_folder().map(|p| state::tildify(&p)),
+                    paste: &mut self.sync_paste,
+                    unreadable: self.sync.as_ref().map_or(0, |s| s.others.unreadable),
+                    error: self.sync.as_ref().and_then(|s| s.error.clone()),
+                    no_folder: self.sync_on && self.sync.is_none(),
+                },
             ) {
                 prefs::Outcome::Open => {}
                 prefs::Outcome::Close => return,
@@ -1509,6 +1617,36 @@ impl App {
                     self.session_news = on;
                     self.mark_dirty();
                 }
+                prefs::Outcome::Sync(on) => {
+                    self.sync_on = on;
+                    self.start_sync();
+                    self.mark_dirty();
+                }
+                prefs::Outcome::SyncFolder(folder) => {
+                    self.sync_folder = folder;
+                    self.start_sync();
+                    self.mark_dirty();
+                }
+                prefs::Outcome::CopySyncKey => {
+                    if let Some(code) = self.sync.as_ref().and_then(|s| s.key_code()) {
+                        ctx.copy_text(code);
+                        self.toast("Copied this Mac's key. Paste it in Preferences on your other Mac.".into());
+                    }
+                }
+                prefs::Outcome::UseSyncKey(text) => match sync::Key::from_code(&text) {
+                    Some(key) => {
+                        let result = self.sync.as_mut().map(|s| s.set_key(key));
+                        match result {
+                            Some(Ok(())) => {
+                                self.sync_paste.clear();
+                                self.toast("This Mac now uses that key.".into());
+                            }
+                            Some(Err(e)) => self.toast(format!("Couldn't keep the key: {e}")),
+                            None => {}
+                        }
+                    }
+                    None => self.toast("That isn't a Huckit key. It starts with huckit-sync-1-.".into()),
+                },
                 prefs::Outcome::IdleMinutes(minutes) => {
                     self.idle_minutes = minutes;
                     self.mark_dirty();
@@ -1795,6 +1933,9 @@ impl App {
                         stops.push((tab.uuid.clone(), message.clone()));
                     }
                 }
+                if hook.last_message.is_some() {
+                    tab.last_message = hook.last_message.clone();
+                }
                 tab.status = Some(hook.status);
                 tab.activity = hook.activity;
                 tab.background = hook.background;
@@ -1825,6 +1966,7 @@ impl App {
             self.close(id);
         }
         self.relay(stops);
+        self.sync_tick();
         for dir in moved_to {
             picker::remember(&mut self.recent_folders, &dir, RECENT_MAX);
         }
@@ -1937,6 +2079,21 @@ impl App {
         out.push_str(&format!("=== intro {:?} pick={:?} keymap={:?}\n", self.intro, self.intro_pick, self.keymap));
         let recent: Vec<String> = self.recent_folders.iter().map(|p| state::tildify(p)).collect();
         out.push_str(&format!("=== recent {recent:?}\n"));
+        if let Some(sync) = &self.sync {
+            let now = sync::now_secs();
+            out.push_str(&format!(
+                "=== sync folder={} device={:?} unreadable={} error={:?}\n",
+                sync.folder().display(),
+                self.sync_device,
+                sync.others.unreadable,
+                sync.error
+            ));
+            for d in &sync.others.devices {
+                let seen = sync::Seen::of(d, now, sync.lost_after());
+                let sessions: Vec<String> = d.sessions.iter().map(|c| format!("{} [{:?}] {}", c.name, c.status, c.folder)).collect();
+                out.push_str(&format!("    {} ({}) {:?} beat {}s ago: {sessions:?}\n", d.name, d.id, seen, now.saturating_sub(d.beat)));
+            }
+        }
         snapshot::write_text(&out);
     }
 
@@ -1995,6 +2152,9 @@ impl App {
             session_news: Some(self.session_news),
             appearance: Some(self.appearance),
             light: theme::is_light(),
+            sync: self.sync_on,
+            sync_folder: self.sync_folder.clone(),
+            sync_device: self.sync_device.clone(),
         });
         self.dirty_since = None;
     }
@@ -4015,6 +4175,14 @@ impl eframe::App for App {
                     egui::Panel::bottom("sidebar-fleet")
                         .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))
                         .show(ui, |ui| self.fleet(ui));
+                    if let Some(sync) = &self.sync
+                        && sync_view::has_rows(&sync.others, sync.lost_after())
+                    {
+                        let zoom = self.sidebar_zoom;
+                        egui::Panel::bottom("sidebar-other-macs")
+                            .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))
+                            .show(ui, |ui| sync_view::show(ui, &sync.others, sync.lost_after(), zoom));
+                    }
                     self.sidebar(ui);
                 });
             self.sidebar_rect = sidebar.response.rect;
@@ -4081,6 +4249,9 @@ impl eframe::App for App {
         self.save();
         // A downloaded update goes in now, for the next launch.
         self.updater.on_quit();
+        if let Some(sync) = &mut self.sync {
+            sync.goodbye();
+        }
         for tab in &self.tabs {
             claude::clear_hook_state(&self.hooks_dir, &tab.uuid);
         }

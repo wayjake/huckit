@@ -1,5 +1,6 @@
 //! Preferences (⌘,): appearance, the start folder, the editor's keys,
-//! update checks, the overview, Claude's hooks, session news, and the intro.
+//! update checks, the overview, Claude's hooks, session news, your other
+//! Macs, and the intro.
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 
@@ -10,6 +11,22 @@ use crate::state::{Appearance, Keymap};
 use crate::theme;
 
 const WIDTH: f32 = 480.0;
+
+/// The "Your other Macs" section's state. The two strings are its fields'
+/// text, kept between frames by the caller.
+pub struct SyncPrefs<'a> {
+    pub on: bool,
+    pub folder: &'a mut String,
+    /// What iCloud Drive's folder would be, shown when the field is empty.
+    pub default_folder: Option<String>,
+    pub paste: &'a mut String,
+    /// Other Macs' files that this Mac's key can't open.
+    pub unreadable: usize,
+    pub error: Option<String>,
+    /// It's on, but there's no folder: iCloud Drive is off and none was
+    /// picked.
+    pub no_folder: bool,
+}
 
 pub enum Outcome {
     Open,
@@ -32,6 +49,14 @@ pub enum Outcome {
     StartFolder(Option<std::path::PathBuf>),
     /// Pass news between the Claude sessions in a repo, or not.
     SessionNews(bool),
+    /// List the sessions on your other Macs, or not.
+    Sync(bool),
+    /// The folder the Macs share for it. None means iCloud Drive's.
+    SyncFolder(Option<std::path::PathBuf>),
+    /// Put this Mac's key on the clipboard.
+    CopySyncKey,
+    /// Use the key pasted from another Mac.
+    UseSyncKey(String),
     Intro,
 }
 
@@ -55,6 +80,7 @@ pub fn show(
     user_hooks: bool,
     session_news: bool,
     start_folder: &mut String,
+    sync: SyncPrefs,
 ) -> Outcome {
     // ↑ ↓ pick the editor keys, until Tab has put the keyboard on a control:
     // then egui moves between controls with them, and Space picks.
@@ -205,6 +231,11 @@ pub fn show(
                      what it means for its work.",
             );
 
+            heading(ui, "Your other Macs");
+            if let Some(o) = sync_section(ui, sync) {
+                outcome = o;
+            }
+
             heading(ui, "Intro");
             if ui.button("Show the intro again").clicked() {
                 outcome = Outcome::Intro;
@@ -223,6 +254,76 @@ pub fn show(
     if down && keymap != Keymap::Vim {
         return Outcome::Keymap(Keymap::Vim);
     }
+    outcome
+}
+
+fn sync_section(ui: &mut egui::Ui, sync: SyncPrefs) -> Option<Outcome> {
+    let mut outcome = None;
+    let mut on = sync.on;
+    if ui.checkbox(&mut on, "List the Claude sessions open on your other Macs").changed() {
+        outcome = Some(Outcome::Sync(on));
+    }
+    help(
+        ui,
+        "Each Mac writes what's open in it to a folder they all share, such as iCloud Drive or a Syncthing \
+             folder, and the sidebar lists the others' sessions: what you asked, what Claude said last, and \
+             the branch. Huckit encrypts it first (XAES-256-GCM), with a key that stays in each Mac's keychain.",
+    );
+    if !sync.on {
+        return outcome;
+    }
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("Shared folder").size(13.0).color(theme::text()));
+    let hint = sync.default_folder.clone().unwrap_or_else(|| "Pick a folder your Macs share".into());
+    let field = ui.add(egui::TextEdit::singleline(sync.folder).hint_text(hint).desired_width(f32::INFINITY));
+    let typed = sync.folder.trim();
+    let path = (!typed.is_empty()).then(|| crate::state::expand_tilde(typed));
+    // Only a folder that's there, so typing a path doesn't start syncing
+    // to every partial one on the way.
+    let usable = path.as_ref().is_none_or(|p| p.is_dir());
+    if field.changed() && usable {
+        outcome = Some(Outcome::SyncFolder(path));
+    }
+    if !usable {
+        ui.label(RichText::new("That isn't a folder yet. Make it first, or pick one your Macs share.").size(12.0).color(theme::needs_input()));
+    } else if sync.no_folder {
+        ui.label(RichText::new("iCloud Drive is off on this Mac, so pick a folder your Macs share.").size(12.0).color(theme::needs_input()));
+    } else {
+        help(ui, "Empty is a Huckit folder in iCloud Drive. Every Mac needs the same folder.");
+    }
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("Key").size(13.0).color(theme::text()));
+    ui.horizontal(|ui| {
+        if ui.button("Copy this Mac's key").clicked() {
+            outcome = Some(Outcome::CopySyncKey);
+        }
+    });
+    ui.add(egui::TextEdit::singleline(sync.paste).hint_text("Paste the key from your other Mac").desired_width(f32::INFINITY));
+    ui.add_enabled_ui(!sync.paste.trim().is_empty(), |ui| {
+        if ui.button("Use this key").clicked() {
+            outcome = Some(Outcome::UseSyncKey(sync.paste.clone()));
+        }
+    });
+    help(
+        ui,
+        "Every Mac needs the same key. Copy it here, then paste it on each of your other Macs, in a way only \
+             you can see (AirDrop to yourself, or Universal Clipboard). Never put it in the shared folder.",
+    );
+    if sync.unreadable > 0 {
+        let n = sync.unreadable;
+        let text = if n == 1 { "One Mac in the folder uses another key.".to_string() } else { format!("{n} Macs in the folder use another key.") };
+        ui.label(RichText::new(format!("{text} Paste its key here to see its sessions.")).size(12.0).color(theme::needs_input()));
+    }
+    if let Some(error) = &sync.error {
+        ui.label(RichText::new(error).size(12.0).color(theme::needs_input()));
+    }
+    help(
+        ui,
+        "For more protection in iCloud Drive, turn on Advanced Data Protection: System Settings › your name › \
+             iCloud › Advanced Data Protection. iCloud then encrypts the folder end to end as well.",
+    );
     outcome
 }
 

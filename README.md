@@ -355,6 +355,38 @@ passed on, and a session is woken at most once every five minutes.
 Otherwise the news waits for its next prompt. Turn this off in Preferences
 under **Session news**.
 
+**Your other Macs.** Turn on **Your other Macs** in Preferences and the
+sidebar lists the Claude sessions open on your other Macs, above the fleet
+panel. Hover one for its folder, its branch (and whether it's pushed or has
+uncommitted changes), what you first and last asked, and what Claude said
+at the end of its latest turn.
+
+Each Mac writes one file about itself into a folder they all share, iCloud
+Drive's `Huckit/sessions` unless you pick another, such as a Syncthing
+folder. A Mac only writes its own file, so two can't overwrite each other.
+It rewrites the file when a session changes, and at least once a minute as a
+heartbeat. When Huckit quits it says so, and the other Macs dim its sessions
+with "quit 3h ago". A Mac that stops without saying so (asleep, crashed, or
+offline) is dimmed after five minutes with "last seen 12m ago", and one not
+heard from in a week is left out.
+
+The files are encrypted before they leave the Mac, with XAES-256-GCM:
+AES-256 in GCM mode, with a fresh random 192-bit nonce for every file. Each
+file is bound to its Mac's ID, so a file copied over another Mac's doesn't
+open. The key is 256 random bits, kept in the Mac's keychain (a test copy
+with `HUCKIT_DATA_DIR` keeps it in that folder instead) and never written to
+the shared folder. Whoever stores the folder sees noise, plus each file's
+name (a random ID), size and date. Every Mac needs the same key: **Copy this
+Mac's key** on the first one, then paste it on the others, somewhere only
+you can see it, such as AirDrop to yourself or Universal Clipboard. A Mac
+with another key is counted, not shown.
+
+For more protection in iCloud Drive, turn on Advanced Data Protection, and
+iCloud encrypts the folder end to end as well: System Settings › your name ›
+iCloud › Advanced Data Protection. It asks you to set up a recovery contact
+or recovery key first, because Apple can't recover your data for you with
+it on. Huckit encrypts its files either way.
+
 **What you asked.** Each Claude tab in the sidebar has your prompts listed
 under it, one line each: the latest eight, with "⋯ N earlier" for the rest.
 The arrow beside the tab collapses the list to a count. ⌘P opens a wider
@@ -449,6 +481,8 @@ about 200 MB for each `claude` process it runs.
 | `src/claude.rs` | Claude launch arguments, hook settings, reading hook state |
 | `src/prompts.rs` | Reads your prompts from a session transcript |
 | `src/relay.rs` | Session news: git changes and turn endings, who hears them, and each tab's inbox |
+| `src/sync.rs` | Your other Macs: each Mac's encrypted file in the shared folder, the key, the heartbeat, and where each session's code is |
+| `src/sync_view.rs` | The sidebar's list of the other Macs' sessions |
 | `src/seek.rs` | Finds a prompt's row on screen, for jumping back to it |
 | `src/procinfo.rs` | Live cwd and foreground process via `proc_pidinfo` |
 | `src/state.rs` | Saved tabs, the editor keymap, and folder grouping |
