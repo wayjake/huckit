@@ -219,6 +219,14 @@ fn basics(ui: &mut egui::Ui) {
         is told right away, unless you've typed there, and says what it means for its work. Turn it off in \
         Preferences (⌘,).",
     );
+    section(ui, "Your other Macs");
+    para(
+        ui,
+        "Turn on Your other Macs in Preferences (⌘,) and the sidebar lists the Claude sessions open on \
+        your other Macs: hover one for its branch, what you asked and what Claude said last. The Macs share \
+        a folder, iCloud Drive's unless you pick another, and each one writes its own file there, encrypted \
+        with a key you copy from one Mac to the others. A Mac that quit or went quiet is dimmed.",
+    );
     section(ui, "Links");
     para(
         ui,
@@ -442,7 +450,7 @@ fn all_keys(ui: &mut egui::Ui) {
         ui,
         &[
             ("⌘B", "Overview: what's waiting on you (longest first), what's working, recent sessions, and each project. It also opens after 10 minutes away; change that in Preferences."),
-            ("⌘,", "Preferences: the editor's keys, update checks, the overview, and session news."),
+            ("⌘,", "Preferences: the editor's keys, update checks, the overview, session news, and your other Macs."),
             ("⌘/", "This help."),
             ("⌘Q", "Quit. Your tabs come back next time."),
         ],

@@ -84,6 +84,15 @@ pub struct Saved {
     /// on System it goes by this.
     #[serde(default)]
     pub light: bool,
+    /// List the Claude sessions on your other Macs (`sync`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync: bool,
+    /// The folder the Macs share for it. None means iCloud Drive's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_folder: Option<PathBuf>,
+    /// This Mac's ID there, made the first time sync is turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_device: Option<String>,
 }
 
 /// Light or dark, or whichever macOS is using.
@@ -173,6 +182,11 @@ fn yes() -> bool {
 }
 
 const DATA_DIR_ENV: &str = "HUCKIT_DATA_DIR";
+
+/// A test copy is running with its own data folder (`HUCKIT_DATA_DIR`).
+pub fn custom_data_dir() -> bool {
+    std::env::var_os(DATA_DIR_ENV).is_some_and(|d| !d.is_empty())
+}
 
 /// Where state, hook files and debug snapshots live. `HUCKIT_DATA_DIR`
 /// moves it, so a test copy can run beside the one you're using.
