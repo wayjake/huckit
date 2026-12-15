@@ -10,6 +10,26 @@ the release is about. What's new and the GitHub release notes
 (wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
 a line on its own is a paragraph.
 
+## 0.1.0-beta.11 · 2026-12-15
+
+See the Claude sessions open on your other Macs, and move between panes the
+way you move between windows.
+
+- **Your other Macs.** Turn it on in Preferences (⌘,) and the sidebar lists
+  the Claude sessions open on your other Macs. Hover one for its folder,
+  branch, what you asked and what Claude said last. The Macs share a folder,
+  iCloud Drive's unless you pick another. Each Mac writes its own file there,
+  encrypted with XAES-256-GCM and a key that stays in its keychain: copy the
+  key from one Mac and paste it on the others. A Mac that quit or went quiet
+  is dimmed.
+- **Desk mode.** ⌘\ hides the sidebar and draws the pane as a window on a
+  desk, with a dock of every pane along the top.
+- **Switcher (hold ⌃, tap Tab).** Every pane as a card with a live picture,
+  the most recently used first. A quick ⌃Tab flips between the last two.
+  It used to step to the next Claude tab; ⌃⌥Tab still steps through folders.
+- **Launchpad (⌘L, or the nine-dot icon).** Every pane as a live square.
+  Click one to go to it, or drag one to reorder your tabs.
+
 ## 0.1.0-beta.10 · 2026-12-14
 
 Claude sessions in the same repo now hear what the others did, and a
