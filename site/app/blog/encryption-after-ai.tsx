@@ -108,8 +108,8 @@ export default function EncryptionAfterAi() {
         <strong>Hybrid key exchange, already on by default.</strong> Key exchange is how two machines agree on a
         session key. Its post-quantum version runs two exchanges side by side: the familiar elliptic-curve one
         (X25519) and the post-quantum one (ML-KEM-768), and the session key is derived from both. In August the
-        IETF published it for TLS as <A href={SRC.rfc10024}>RFC 10024</A>, whose stated aim is "to provide security
-        as long as at least one of the component algorithms remains secure." That matters this month in particular.
+        IETF published it for TLS as <A href={SRC.rfc10024}>RFC 10024</A>. In NIST's words, the point of a hybrid is
+        that "derived keys remain secure if at least one of the component schemes is secure." That matters this month in particular.
         The December reports touch an elliptic-curve variant and, in theory, the lattice problems under ML-KEM. A
         hybrid fails only if both halves do. Apple's TLS connections on{" "}
         <A href={SRC.appleTls}>macOS Tahoe 26 and iOS 26</A> already offer it, and{" "}
@@ -135,7 +135,9 @@ export default function EncryptionAfterAi() {
       </p>
       <p>
         For someone building an app, that means the platform brings most of the upgrade. If your app talks to its
-        server through the system's TLS, it got hybrid key exchange with an OS update. What won't upgrade itself is
+        server through the system's TLS, an OS update made it offer hybrid key exchange, and it gets it once your
+        server or CDN supports it too. On a Mac, <code>nscurl --tls-diagnostics</code> against your URL shows which
+        one a server picks. What won't upgrade itself is
         what you built yourself: a custom handshake, tokens signed with RSA or ECDSA, a key wrapped with RSA and
         stored in a format that doesn't say so. Those are the places to list now.
       </p>
@@ -183,11 +185,11 @@ export default function EncryptionAfterAi() {
         when NIST's dates arrive.
       </p>
       <p>
-        Huckit falls on both sides. Its updates rely on public-key cryptography, as they should: the download and
-        the checksum it's compared against both come from GitHub over TLS, and the app is signed with an Apple
-        Developer ID and notarized, which macOS checks when you first install it. Many Macs check that signature,
-        and none of them can forge it. Session sync is the other side: one person, a few Macs, and a key you can
-        carry yourself.
+        Huckit falls on both sides. Getting the app relies on public-key cryptography, as it should. The first
+        download is signed with our Apple Developer ID and notarized by Apple, and macOS checks both before it
+        opens: every Mac can check that signature, and none can forge it. Later updates come from GitHub over TLS
+        and are checked against the SHA-256 checksum GitHub reports for the release. Session sync is the other
+        side: one person, a few Macs, and a key you can carry yourself.
       </p>
 
       <h2>How we're approaching it in Huckit</h2>
@@ -222,7 +224,7 @@ export default function EncryptionAfterAi() {
           beside this one. Each file is also tied to the Mac that wrote it: one copied over another Mac's won't open.
         </li>
         <li>
-          <strong>No credentials in the files.</strong> Prompts and messages are trimmed, user names and tokens are removed from git
+          <strong>Trimmed, and no credentials in remote URLs.</strong> Prompts and messages are trimmed, user names and tokens are removed from git
           remote URLs before anything is written, and the key never goes in the shared folder.
         </li>
       </ul>
