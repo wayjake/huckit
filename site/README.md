@@ -1,6 +1,6 @@
 # huckit-site
 
-The Huckit marketing page: one prerendered page, built with React Router (framework mode, `ssr: false`) and Tailwind v4.
+The Huckit marketing site: the home page and a blog, prerendered to static files with React Router (framework mode, `ssr: false`) and Tailwind v4.
 
 ```sh
 npm install
@@ -8,6 +8,15 @@ npm run dev         # http://localhost:5173
 npm run typecheck
 npm run build       # writes build/client/index.html and the static assets
 ```
+
+## The blog
+
+Posts live in `app/blog/`. To add one:
+
+1. Add its entry at the top of `POSTS` in `app/blog/posts.ts`: the slug (its address, `/blog/<slug>`), the title, a shorter `seoTitle` (under about 60 characters), a description (under about 155), the date and the minutes to read.
+2. Write its text as a component in `app/blog/<slug>.tsx`, and name it in `app/blog/bodies.ts`. Inside it, plain `<p>`, `<h2>`, `<ul>`, `<a>`, `<strong>` and `<em>` are styled by `.post` in `app/app.css`; `className="lede"` makes the opening paragraph larger.
+
+`react-router.config.ts` prerenders every post in `POSTS`, and the sitemap lists them, so there's nothing else to change. `posts.ts` stays plain data because the build config imports it.
 
 ## Deploying on Vercel
 
@@ -17,7 +26,7 @@ The social card (`og:image`), the canonical link and `sitemap.xml` need absolute
 
 ## SEO
 
-The title, description, social card tags and the `SoftwareApplication` JSON-LD are in `meta()` in `app/routes/home.tsx`. Keep the title under about 60 characters and the description under about 155, or search results cut them off. `robots.txt` and `sitemap.xml` are resource routes (`app/routes/robots.ts`, `app/routes/sitemap.ts`) prerendered to files at build time (the build script deletes the `.data` files React Router writes beside them); add any new page to `prerender` in `react-router.config.ts` and to the sitemap.
+The title, description, social card tags and the `SoftwareApplication` JSON-LD are in `meta()` in `app/routes/home.tsx`. Keep the title under about 60 characters and the description under about 155, or search results cut them off. `robots.txt` and `sitemap.xml` are resource routes (`app/routes/robots.ts`, `app/routes/sitemap.ts`) prerendered to files at build time (the build script deletes the `.data` files React Router writes beside them); add any new page (other than a blog post, which is picked up from `POSTS`) to `prerender` in `react-router.config.ts` and to the sitemap. Each blog post gets its own title, description, canonical link, `og:type` of `article` and `BlogPosting` JSON-LD in `app/routes/blog-post.tsx`.
 
 ## Releases
 
