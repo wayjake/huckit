@@ -455,9 +455,6 @@ pub fn launchpad(ctx: &egui::Context, lp: &mut Launchpad, cards: &[Card], pane: 
             lp.selected = to;
         }
     }
-    if let Some(m) = moved {
-        return m;
-    }
 
     let open_t = ease(((now - opened) as f32) / OPEN_FOR);
     let fade = open_t * (1.0 - leave_t.unwrap_or(0.0));
@@ -493,7 +490,8 @@ pub fn launchpad(ctx: &egui::Context, lp: &mut Launchpad, cards: &[Card], pane: 
         move_to(&mut order, from, to);
     }
 
-    let mut outcome = Outcome::Open;
+    // A move from the keyboard still draws this frame, then takes effect.
+    let mut outcome = moved.unwrap_or(Outcome::Open);
     egui::Area::new(egui::Id::unique("pane-launchpad")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (full, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));

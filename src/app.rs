@@ -2046,6 +2046,8 @@ impl App {
             return false;
         }
         match key {
+            // The editor has its own ⌘L (changed files only, or all).
+            Key::L if self.active_tab().is_some_and(|t| t.editor_running) => return false,
             Key::L => self.toggle_launchpad(ctx),
             Key::Backslash => self.toggle_desk(),
             Key::T if m.shift => self.new_shell_at_start(),
@@ -3596,8 +3598,13 @@ impl App {
         let mut text_area = rect;
         text_area.max.x = launchpad_rect.left() - PAD;
         if self.desk {
-            // A dock of every pane, clear of the traffic lights.
-            text_area.min.x += panes::TRAFFIC_LIGHTS;
+            // A dock of every pane, clear of the traffic lights (which full
+            // screen hides).
+            if !ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                text_area.min.x += panes::TRAFFIC_LIGHTS;
+            } else {
+                text_area.min.x += PAD;
+            }
             let cards = self.pane_cards(ui.input(|i| i.time));
             match panes::dock(ui, text_area, &cards, self.active) {
                 Some(Some(id)) => self.activate(id),

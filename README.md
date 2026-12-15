@@ -108,7 +108,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘W | Close tab |
 | ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
 | ⌃Tab / ⌃⇧Tab | The switcher: hold ⌃ and tap Tab (⇧Tab goes back) through every pane, the most recently used first; let go of ⌃ to go there. A quick ⌃Tab flips between the last two |
-| ⌘L | The launchpad: every pane as a live square. Click one to zoom into it, drag one to a new place (the sidebar keeps that order within each folder), or use the arrows and Enter; ⌥ arrows move the selected pane. The nine-dot icon at the top right opens it too |
+| ⌘L | The launchpad: every pane as a live square. Click one to zoom into it, drag one to a new place (the sidebar keeps that order within each folder), or use the arrows and Enter; ⌥ arrows move the selected pane. The nine-dot icon at the top right opens it too, including from an editor tab, which keeps ⌘L for itself |
 | ⌘\ | Desk mode: the sidebar goes away, the pane is drawn as a window on a desk, and the top bar lists every pane |
 | ⌃⌘F | Full screen |
 | ⌃⌥Tab / ⌃⌥⇧Tab | Next / previous folder |
