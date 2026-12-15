@@ -1,6 +1,8 @@
 // "Encryption after AI": what was announced in December 2026, what it does and
-// doesn't touch, and how Huckit's session sync is designed around it. Every
-// claim about the news is linked to where it was said; keep it that way.
+// doesn't touch, how public-key cryptography is being upgraded, how to tell
+// whether an app needs it, and how Huckit's session sync is designed around
+// it. Every claim about the news and the standards is linked to where it was
+// said; keep it that way.
 
 const SRC = {
   statement: "https://www.whitehouse.gov/wp-content/uploads/2026/12/Encryption-Statement.pdf",
@@ -15,6 +17,11 @@ const SRC = {
   xaes: "https://github.com/C2SP/C2SP/blob/main/XAES-256-GCM.md",
   crate: "https://github.com/RustCrypto/AEADs/tree/master/xaes-256-gcm",
   adp: "https://support.apple.com/guide/security-pdf/advanced-data-protection-for-icloud-sec973254c5f/web",
+  rfc10024: "https://datatracker.ietf.org/doc/rfc10024/",
+  appleTls: "https://support.apple.com/en-us/122756",
+  openssh: "https://www.openssh.org/txt/release-10.0",
+  cloudflare: "https://blog.cloudflare.com/post-quantum-roadmap/",
+  nist: "https://csrc.nist.gov/pubs/ir/8547/final",
 };
 
 function A({ href, children }: { href: string; children: React.ReactNode }) {
@@ -27,8 +34,8 @@ export default function EncryptionAfterAi() {
       <p className="lede">
         In the first weeks of December, the U.S. government and the biggest AI labs said much the same thing: AI models
         have started finding real weaknesses in some of the cryptography that protects the internet. This post sets out
-        what was actually said, what it touches and what it doesn't, and how we built Huckit's newest feature with it in
-        mind.
+        what was actually said, what it touches and what it doesn't, how public-key cryptography is being upgraded,
+        how to tell whether your app needs it, and how we built Huckit's newest feature with all this in mind.
       </p>
 
       <h2>What happened</h2>
@@ -83,12 +90,105 @@ export default function EncryptionAfterAi() {
       </p>
       <p>So if you build software that keeps secrets, the practical lessons are short:</p>
       <ul>
-        <li>Don't use public-key cryptography where you don't need it.</li>
+        <li>Don't use public-key cryptography where you don't need it. Below is a way to tell when you do.</li>
         <li>For data at rest, use 256-bit keys and a mode that's hard to misuse.</li>
         <li>Use well-reviewed code, and test it against published answers.</li>
         <li>Label what you write with a format version, so you can change the cipher later without guessing.</li>
-        <li>Store less. What isn't written down can't leak.</li>
+        <li>
+          Ask how long each secret has to stay secret. If it has to outlast today's key exchange, don't let it depend
+          on that key exchange alone.
+        </li>
       </ul>
+
+      <h2>How public-key cryptography is being fixed</h2>
+      <p>
+        The upgrade is already under way, and most of it happens below your code. It has three parts.
+      </p>
+      <p>
+        <strong>Hybrid key exchange, already on by default.</strong> Key exchange is how two machines agree on a
+        session key. Its post-quantum version runs two exchanges side by side: the familiar elliptic-curve one
+        (X25519) and the post-quantum one (ML-KEM-768), and the session key is derived from both. In August the
+        IETF published it for TLS as <A href={SRC.rfc10024}>RFC 10024</A>, whose stated aim is "to provide security
+        as long as at least one of the component algorithms remains secure." That matters this month in particular.
+        The December reports touch an elliptic-curve variant and, in theory, the lattice problems under ML-KEM. A
+        hybrid fails only if both halves do. Apple's TLS connections on{" "}
+        <A href={SRC.appleTls}>macOS Tahoe 26 and iOS 26</A> already offer it, and{" "}
+        <A href={SRC.openssh}>OpenSSH 10.0</A> has used the SSH version by default since April 2025.
+      </p>
+      <p>
+        <strong>Signatures next, more slowly.</strong> Key exchange came first because of "harvest now, decrypt
+        later": traffic recorded today can be decrypted whenever the math falls, so it needed protecting years
+        ahead. A signature only has to hold up while someone is still checking it, which bought time. But the keys
+        that last, like a certificate authority's root or the key that signs software updates, have to be replaced
+        before anyone can forge with them, and every system that checks them has to change at the same time.{" "}
+        <A href={SRC.cloudflare}>Cloudflare</A>, which already uses post-quantum encryption for most of its
+        products, targets 2029 to be fully post-quantum "including, crucially, post-quantum authentication."
+      </p>
+      <p>
+        <strong>A deadline.</strong> NIST's final transition report, <A href={SRC.nist}>IR 8547</A>, published
+        October 27, deprecates RSA, ECDSA, EdDSA and elliptic-curve Diffie-Hellman after 2030, at every approved
+        strength, and disallows them under NIST standards after 2035. It names ML-KEM-768 as the default for key
+        exchange. It expects hybrids to be "temporary measures that lead to a second transition" to post-quantum
+        alone. It says NIST's symmetric standards are "significantly less vulnerable to known quantum attacks" than
+        its public-key ones, and the only symmetric algorithms it retires are those below 128 bits. Federal systems
+        that hold sensitive data have an earlier date: post-quantum key exchange by December 31, 2030.
+      </p>
+      <p>
+        For someone building an app, that means the platform brings most of the upgrade. If your app talks to its
+        server through the system's TLS, it got hybrid key exchange with an OS update. What won't upgrade itself is
+        what you built yourself: a custom handshake, tokens signed with RSA or ECDSA, a key wrapped with RSA and
+        stored in a format that doesn't say so. Those are the places to list now.
+      </p>
+
+      <h2>Does your app need public-key cryptography?</h2>
+      <p>
+        Public-key cryptography solves problems that symmetric cryptography can't. Two parties who have never shared
+        a secret can talk privately. One party can prove something to many others without giving them the power to
+        fake it. If your app has neither problem, the public-key parts add risk and do no work. Ask these questions
+        in order:
+      </p>
+      <ul>
+        <li>
+          <strong>Can both ends get the same key beforehand, over a channel you already trust?</strong> Examples are
+          one person's own devices, a server and its own database, or two services you deploy from the same secret
+          store. If so, a shared 256-bit key is simpler, and nothing in December's news touches it. Huckit's
+          session sync is this case.
+        </li>
+        <li>
+          <strong>Do strangers need to talk?</strong> A browser reaching your server for the first time, or a user
+          sending a file to someone they've never met, has no earlier channel to carry a key. That needs key
+          exchange. Use TLS or another well-reviewed protocol rather than building one from parts.
+        </li>
+        <li>
+          <strong>Must whoever checks be unable to forge?</strong> With a shared key (an HMAC), anyone who can check
+          a tag can also make one. That's fine when the checker is you, as with a session cookie your own server
+          issues and reads. It isn't fine for an update that many machines check, or a token a third party checks.
+          Those need signatures.
+        </li>
+        <li>
+          <strong>Must you be able to encrypt something you can't decrypt?</strong> One example is a server that
+          collects uploads it should never read. Another is a backup encrypted to a key kept offline. Encrypting to
+          a public key fits, and the private key stays somewhere else.
+        </li>
+        <li>
+          <strong>Must a stolen key leave past data safe?</strong> That property is forward secrecy. Each session
+          gets a fresh key that's thrown away afterwards, and the fresh keys come from a public-key exchange. One
+          long-lived shared key doesn't give you this: whoever steals it can read everything it ever protected.
+        </li>
+      </ul>
+      <p>
+        If any answer points to public-key cryptography, use it, and follow the same rules each time. Use a
+        platform protocol rather than raw primitives. Choose hybrid key exchange where it's offered. Use the
+        public-key step only to set up a short-lived symmetric key. Label your formats, so the algorithm can change
+        when NIST's dates arrive.
+      </p>
+      <p>
+        Huckit falls on both sides. Its updates rely on public-key cryptography, as they should: the download and
+        the checksum it's compared against both come from GitHub over TLS, and the app is signed with an Apple
+        Developer ID and notarized, which macOS checks when you first install it. Many Macs check that signature,
+        and none of them can forge it. Session sync is the other side: one person, a few Macs, and a key you can
+        carry yourself.
+      </p>
 
       <h2>How we're approaching it in Huckit</h2>
       <p>
@@ -122,7 +222,7 @@ export default function EncryptionAfterAi() {
           beside this one. Each file is also tied to the Mac that wrote it: one copied over another Mac's won't open.
         </li>
         <li>
-          <strong>Less to leak.</strong> Prompts and messages are trimmed, user names and tokens are removed from git
+          <strong>No credentials in the files.</strong> Prompts and messages are trimmed, user names and tokens are removed from git
           remote URLs before anything is written, and the key never goes in the shared folder.
         </li>
       </ul>
@@ -130,6 +230,10 @@ export default function EncryptionAfterAi() {
       <ul>
         <li>Whoever stores the folder can still see each file's name (a random ID), its size, and when it changed.</li>
         <li>The key doesn't rotate yet, and you move it between Macs by hand.</li>
+        <li>
+          There's no forward secrecy. Anyone who gets the key can read every file it has encrypted, which is the
+          price of leaving out key exchange.
+        </li>
         <li>The XAES-256-GCM library is young: version 0.1.0.</li>
         <li>
           We plan to let iCloud Keychain carry the key for you. That's end-to-end encrypted, but it relies on Apple's
@@ -179,6 +283,22 @@ export default function EncryptionAfterAi() {
         </li>
         <li>
           <A href={SRC.xaes}>C2SP: XAES-256-GCM</A>
+        </li>
+        <li>
+          <A href={SRC.nist}>NIST IR 8547: Transition to Post-Quantum Cryptography Standards</A>, October 27, 2026
+        </li>
+        <li>
+          <A href={SRC.rfc10024}>RFC 10024: Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS
+          1.3</A>, August 2026
+        </li>
+        <li>
+          <A href={SRC.appleTls}>Apple: Prepare your network for quantum-secure encryption in TLS</A>, June 18, 2026
+        </li>
+        <li>
+          <A href={SRC.openssh}>OpenSSH 10.0 release notes</A>, April 9, 2025
+        </li>
+        <li>
+          <A href={SRC.cloudflare}>Cloudflare: Cloudflare targets 2029 for full post-quantum security</A>
         </li>
       </ul>
     </>
