@@ -9,6 +9,7 @@ mod input;
 mod intro;
 mod links;
 mod overview;
+mod panes;
 mod picker;
 mod prefs;
 mod procinfo;

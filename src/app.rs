@@ -25,6 +25,7 @@ use crate::input::{self, MouseButton};
 use crate::intro::{self, Choice};
 use crate::links;
 use crate::overview;
+use crate::panes;
 use crate::picker::{self, Picker};
 use crate::prefs;
 use crate::procinfo;
@@ -284,6 +285,10 @@ enum Dialog {
     WhatsNew { entries: Vec<changelog::Entry>, at: usize },
     /// Every session at a glance (⌘B), also opened after a while away.
     Overview(overview::View),
+    /// Every pane, the last used first, while ⌃ is held after ⌃Tab.
+    Switcher(panes::Switcher),
+    /// Every pane as a live square, to go to or reorder (⌘L).
+    Launchpad(panes::Launchpad),
     /// What to call a new worktree for Claude in the repo at `repo` (⌘⇧E).
     Worktree { repo: PathBuf, text: String },
     /// Whether to remove a worktree of `repo`, closing `tabs` (the ones in it).
@@ -375,6 +380,12 @@ pub struct App {
     idle_overview: bool,
     /// The fleet panel is folded down to its header.
     fleet_folded: bool,
+    /// Desk mode (⌘\): no sidebar, and the pane drawn as a window on a desk.
+    desk: bool,
+    /// Tabs, the most recently used first, for the ⌃Tab switcher.
+    recent: Vec<u64>,
+    /// Where the terminal was drawn last frame, for the launchpad to zoom into.
+    pane_rect: Rect,
     /// Our hooks are in Claude's own settings, so every Claude in a tab
     /// reports its status, however it was started.
     user_hooks: bool,
@@ -509,6 +520,9 @@ impl App {
             last_input: Instant::now(),
             idle_overview: true,
             fleet_folded: false,
+            desk: false,
+            recent: Vec::new(),
+            pane_rect: Rect::NOTHING,
             user_hooks: claude::user_hooks_installed(),
             user_hooks_declined: false,
             idle_minutes: overview::IDLE_MINUTES,
@@ -548,6 +562,7 @@ impl App {
         self.check_updates = saved.check_updates.unwrap_or(true);
         self.idle_overview = saved.idle_overview.unwrap_or(true);
         self.fleet_folded = saved.fleet_folded;
+        self.desk = saved.desk;
         self.user_hooks_declined = saved.user_hooks_declined;
         self.idle_minutes = saved.idle_minutes.filter(|m| *m > 0).unwrap_or(overview::IDLE_MINUTES);
         self.caps_esc_pref = saved.caps_esc.unwrap_or(true);
@@ -744,6 +759,7 @@ impl App {
     fn close(&mut self, id: u64) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
         let tab = self.tabs.remove(idx);
+        self.recent.retain(|r| *r != id);
         self.inboxes.forget(&tab.uuid);
         claude::clear_hook_state(&self.hooks_dir, &tab.uuid);
         self.fallback_cwd = tab.cwd.clone();
@@ -768,6 +784,7 @@ impl App {
     fn activate(&mut self, id: u64) {
         let previous = self.active;
         self.active = Some(id);
+        panes::touch(&mut self.recent, id);
         for tab in &mut self.tabs {
             let visible = tab.id == id;
             tab.session.set_visible(visible);
@@ -1237,6 +1254,69 @@ impl App {
         }
     }
 
+    // ---- panes -----------------------------------------------------------
+
+    /// ⌃Tab (⌃⇧Tab): the switcher, on the pane used before this one (or the
+    /// oldest). It stays while ⌃ is held.
+    fn open_switcher(&mut self, back: bool) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let order = panes::recent_first(&self.recent, &ids);
+        if order.len() < 2 {
+            self.toast("Only one pane".into());
+            return;
+        }
+        self.open_dialog(Dialog::Switcher(panes::Switcher::new(order, back)));
+    }
+
+    /// ⌘L: every pane as a square, or put them away again.
+    fn toggle_launchpad(&mut self, ctx: &egui::Context) {
+        match &mut self.dialog {
+            Some(Dialog::Launchpad(lp)) => lp.close(ctx.input(|i| i.time)),
+            None => {
+                if self.tabs.is_empty() {
+                    return;
+                }
+                let at = self.active.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
+                self.open_dialog(Dialog::Launchpad(panes::Launchpad::new(at)));
+            }
+            _ => {}
+        }
+    }
+
+    /// ⌘\: desk mode on or off.
+    fn toggle_desk(&mut self) {
+        self.desk = !self.desk;
+        self.toast(if self.desk { "Desk mode  ·  ⌘\\ for the sidebar".into() } else { "Sidebar".into() });
+        self.mark_dirty();
+    }
+
+    /// A pane dragged to a new place in the launchpad. That's the tabs' own
+    /// order, which the sidebar keeps within each folder.
+    fn move_tab(&mut self, id: u64, to: usize) {
+        if let Some(from) = self.tabs.iter().position(|t| t.id == id) {
+            panes::move_to(&mut self.tabs, from, to);
+            self.mark_dirty();
+        }
+    }
+
+    /// Every tab as the switcher, the launchpad and the dock show it.
+    fn pane_cards(&self, now: f64) -> Vec<panes::Card> {
+        self.tabs
+            .iter()
+            .map(|t| {
+                let (glyph, color) = status_icon(t, now);
+                let detail = match t.status {
+                    Some(AgentStatus::NeedsInput) if t.claude_live() => t.status_message.clone(),
+                    _ => t.activity_tag(),
+                };
+                panes::Card { id: t.id, label: t.label(), folder: state::folder_name(&t.group), glyph, color, detail }
+            })
+            .collect()
+    }
+
     /// After a while with no input, the overview opens by itself, so it's
     /// there when you come back. Not over the intro or another dialog.
     fn overview_when_idle(&mut self, ctx: &egui::Context) {
@@ -1343,6 +1423,41 @@ impl App {
                     open = Dialog::WhatsNew { entries, at };
                 }
             },
+            Dialog::Switcher(sw) => {
+                let cards = self.pane_cards(ctx.input(|i| i.time));
+                let outcome = {
+                    let (tabs, metrics) = (&self.tabs, self.metrics.clone());
+                    let mut thumb = |ui: &mut egui::Ui, id: u64, r: Rect, a: f32| paint_thumbnail(tabs, metrics.as_ref(), ui, id, r, a);
+                    panes::switcher(ctx, sw, &cards, &mut thumb)
+                };
+                match outcome {
+                    panes::Outcome::Open | panes::Outcome::Move { .. } => {}
+                    panes::Outcome::Close => return,
+                    panes::Outcome::Go(id) => {
+                        self.activate(id);
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            Dialog::Launchpad(lp) => {
+                let cards = self.pane_cards(ctx.input(|i| i.time));
+                let outcome = {
+                    let (tabs, metrics) = (&self.tabs, self.metrics.clone());
+                    let mut thumb = |ui: &mut egui::Ui, id: u64, r: Rect, a: f32| paint_thumbnail(tabs, metrics.as_ref(), ui, id, r, a);
+                    panes::launchpad(ctx, lp, &cards, self.pane_rect, &mut thumb)
+                };
+                match outcome {
+                    panes::Outcome::Open => {}
+                    panes::Outcome::Close => return,
+                    panes::Outcome::Go(id) => {
+                        self.activate(id);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    panes::Outcome::Move { id, to } => self.move_tab(id, to),
+                }
+            }
             Dialog::Overview(view) => {
                 let board = self.overview_board();
                 match overview::show(ctx, view, &board) {
@@ -1580,31 +1695,6 @@ impl App {
         self.activate(next);
     }
 
-    /// ⌃Tab: the next tab running Claude, in sidebar order across every
-    /// folder (⌃⇧Tab the one before).
-    fn cycle_claude(&mut self, delta: isize) {
-        let order: Vec<u64> = self.folders().iter().flat_map(|(f, _)| self.tabs_in_folder(f)).collect();
-        let live: Vec<bool> = order.iter().map(|id| self.tab(*id).is_some_and(|t| t.claude_live())).collect();
-        if !live.contains(&true) {
-            self.toast("No Claude sessions running".into());
-            return;
-        }
-        let n = order.len() as isize;
-        // From a tab that isn't Claude, the next one after it in the sidebar.
-        let from = match order.iter().position(|id| Some(*id) == self.active) {
-            Some(i) => i as isize,
-            None if delta > 0 => -1,
-            None => n,
-        };
-        for step in 1..=n {
-            let i = (from + delta * step).rem_euclid(n) as usize;
-            if live[i] {
-                self.activate(order[i]);
-                return;
-            }
-        }
-    }
-
     // ---- polling ---------------------------------------------------------
 
     /// Refresh what we know about every tab: its directory, what's running in
@@ -1822,6 +1912,8 @@ impl App {
             Some(Dialog::Name { tab, text, fork }) => format!("name tab={tab} fork={fork} text={text:?}"),
             Some(Dialog::Help(h)) => format!("help page={:?} keys={:?}", h.page, h.keys),
             Some(Dialog::Prefs) => "prefs".to_string(),
+            Some(Dialog::Switcher(sw)) => sw.describe(),
+            Some(Dialog::Launchpad(lp)) => lp.describe(),
             Some(Dialog::Overview(view)) => {
                 let board = self.overview_board();
                 let names = |list: Vec<&overview::Item>| list.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
@@ -1895,6 +1987,7 @@ impl App {
             seen_version: self.seen_version.clone(),
             idle_overview: Some(self.idle_overview),
             fleet_folded: self.fleet_folded,
+            desk: self.desk,
             user_hooks_declined: self.user_hooks_declined,
             idle_minutes: Some(self.idle_minutes),
             caps_esc: Some(self.caps_esc_pref),
@@ -1941,13 +2034,20 @@ impl App {
         let cmd = m.mac_cmd || (m.command && !cfg!(target_os = "macos"));
         if m.ctrl && key == Key::Tab {
             let delta = if m.shift { -1 } else { 1 };
-            if m.alt { self.cycle_folder(delta) } else { self.cycle_claude(delta) }
+            if m.alt { self.cycle_folder(delta) } else { self.open_switcher(m.shift) }
+            return true;
+        }
+        if cmd && m.ctrl && key == Key::F {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
             return true;
         }
         if !cmd {
             return false;
         }
         match key {
+            Key::L => self.toggle_launchpad(ctx),
+            Key::Backslash => self.toggle_desk(),
             Key::T if m.shift => self.new_shell_at_start(),
             Key::T => self.new_shell(),
             Key::E if m.shift => self.ask_worktree(None),
@@ -2141,6 +2241,12 @@ impl App {
                     if modifiers.mac_cmd && matches!(self.dialog, Some(Dialog::Help(_) | Dialog::Prefs)) =>
                 {
                     self.shortcut(ctx, *key, *modifiers);
+                }
+                // ⌘L puts the launchpad away.
+                Event::Key { key: Key::L, pressed: true, modifiers, .. }
+                    if modifiers.mac_cmd && matches!(self.dialog, Some(Dialog::Launchpad(_))) =>
+                {
+                    self.toggle_launchpad(ctx);
                 }
                 // ⌘B closes the overview.
                 Event::Key { key: Key::B, pressed: true, modifiers, .. }
@@ -3440,6 +3546,10 @@ impl App {
         let help_rect = Rect::from_center_size(Pos2::new(rect.right() - PAD - size.x / 2.0, rect.center().y), size);
         let prefs_rect = help_rect.translate(Vec2::new(-size.x - 2.0, 0.0));
         let overview_rect = prefs_rect.translate(Vec2::new(-size.x - 2.0, 0.0));
+        let launchpad_rect = overview_rect.translate(Vec2::new(-size.x - 2.0, 0.0));
+        let launchpad_hit = ui
+            .interact(launchpad_rect, ui.scope_id().with("launchpad-button"), Sense::click())
+            .on_hover_text("Every pane  ⌘L");
         let help_hit = ui
             .interact(help_rect, ui.scope_id().with("help-button"), Sense::click())
             .on_hover_text("Help  ⌘/");
@@ -3449,7 +3559,12 @@ impl App {
         let overview_hit = ui
             .interact(overview_rect, ui.scope_id().with("overview-button"), Sense::click())
             .on_hover_text("Overview  ⌘B");
-        for (hit, r) in [(&help_hit, help_rect), (&prefs_hit, prefs_rect), (&overview_hit, overview_rect)] {
+        for (hit, r) in [
+            (&help_hit, help_rect),
+            (&prefs_hit, prefs_rect),
+            (&overview_hit, overview_rect),
+            (&launchpad_hit, launchpad_rect),
+        ] {
             if hit.hovered() {
                 ui.painter().rect_filled(r, 5.0, theme::sidebar_hover());
             }
@@ -3458,6 +3573,16 @@ impl App {
         help::draw_help_icon(ui.painter(), help_rect.center(), color(&help_hit));
         help::draw_prefs_icon(ui.painter(), prefs_rect.center(), color(&prefs_hit));
         overview::draw_icon(ui.painter(), overview_rect.center(), color(&overview_hit));
+        // Nine dots: the launchpad.
+        for dx in [-1.0, 0.0, 1.0] {
+            for dy in [-1.0, 0.0, 1.0] {
+                ui.painter().circle_filled(launchpad_rect.center() + Vec2::new(dx, dy) * 4.5, 1.4, color(&launchpad_hit));
+            }
+        }
+        if launchpad_hit.clicked() {
+            let ctx = ui.ctx().clone();
+            self.toggle_launchpad(&ctx);
+        }
         if overview_hit.clicked() {
             self.toggle_overview();
         }
@@ -3469,7 +3594,21 @@ impl App {
         }
 
         let mut text_area = rect;
-        text_area.max.x = overview_rect.left() - PAD;
+        text_area.max.x = launchpad_rect.left() - PAD;
+        if self.desk {
+            // A dock of every pane, clear of the traffic lights.
+            text_area.min.x += panes::TRAFFIC_LIGHTS;
+            let cards = self.pane_cards(ui.input(|i| i.time));
+            match panes::dock(ui, text_area, &cards, self.active) {
+                Some(Some(id)) => self.activate(id),
+                Some(None) => {
+                    let ctx = ui.ctx().clone();
+                    self.toggle_launchpad(&ctx);
+                }
+                None => {}
+            }
+            return;
+        }
         let painter = ui.painter_at(text_area);
         let Some(tab) = self.active_tab() else { return };
         let mut text = state::tildify(tab.here());
@@ -3492,7 +3631,7 @@ impl App {
         );
     }
 
-    fn terminal(&mut self, ui: &mut egui::Ui, rect: Rect, events: &[Event]) {
+    fn terminal(&mut self, ui: &mut egui::Ui, rect: Rect, corners: egui::CornerRadius, events: &[Event]) {
         let id = ui.scope_id().with("terminal");
         // The sidebar's resize handle reaches a few points into our left edge
         // (inside the padding). Stay out of it so dragging there resizes the
@@ -3517,7 +3656,7 @@ impl App {
             )
         });
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::rgb(theme::bg()));
+        painter.rect_filled(rect, corners, theme::rgb(theme::bg()));
 
         let metrics = match &self.metrics {
             Some(m) => m.clone(),
@@ -3853,26 +3992,30 @@ impl eframe::App for App {
         }
         self.handle_keyboard(&ctx, &events);
 
-        let sidebar = egui::Panel::left("sidebar")
-            .resizable(true)
-            .default_size(self.sidebar_width)
-            .size_range(SIDEBAR_MIN..=SIDEBAR_MAX)
-            .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(8, 6)))
-            .show(ui, |ui| {
-                scale_style(ui, self.sidebar_zoom);
-                egui::Panel::bottom("sidebar-footer")
-                    .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(2, 6)))
-                    .show(ui, |ui| self.footer(ui));
-                egui::Panel::bottom("sidebar-fleet")
-                    .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))
-                    .show(ui, |ui| self.fleet(ui));
-                self.sidebar(ui);
-            });
-        self.sidebar_rect = sidebar.response.rect;
-        let width = sidebar.response.rect.width();
-        if (width - self.sidebar_width).abs() >= 0.5 {
-            self.sidebar_width = width;
-            self.mark_dirty();
+        if self.desk {
+            self.sidebar_rect = Rect::NOTHING;
+        } else {
+            let sidebar = egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(self.sidebar_width)
+                .size_range(SIDEBAR_MIN..=SIDEBAR_MAX)
+                .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(8, 6)))
+                .show(ui, |ui| {
+                    scale_style(ui, self.sidebar_zoom);
+                    egui::Panel::bottom("sidebar-footer")
+                        .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(2, 6)))
+                        .show(ui, |ui| self.footer(ui));
+                    egui::Panel::bottom("sidebar-fleet")
+                        .frame(egui::Frame::new().fill(theme::sidebar_bg()).inner_margin(egui::Margin::symmetric(0, 0)))
+                        .show(ui, |ui| self.fleet(ui));
+                    self.sidebar(ui);
+                });
+            self.sidebar_rect = sidebar.response.rect;
+            let width = sidebar.response.rect.width();
+            if (width - self.sidebar_width).abs() >= 0.5 {
+                self.sidebar_width = width;
+                self.mark_dirty();
+            }
         }
 
         self.prompts_rect = None;
@@ -3890,14 +4033,23 @@ impl eframe::App for App {
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let full = ui.max_rect();
-            ui.painter().rect_filled(full, 0.0, theme::rgb(theme::bg()));
+            ui.painter().rect_filled(full, 0.0, if self.desk { theme::desk() } else { theme::rgb(theme::bg()) });
             let header = Rect::from_min_size(full.min, Vec2::new(full.width(), HEADER_HEIGHT));
             let body = Rect::from_min_max(Pos2::new(full.min.x, header.max.y), full.max);
             self.header(ui, header);
             // While the intro or a dialog is up, the terminal gets no input at all.
             let blocked = self.intro.is_some() || self.dialog.is_some();
-            self.terminal(ui, body, if blocked { &[] } else { &events });
-            self.draw_toast(ui, body);
+            let (pane, corners) = if self.desk {
+                let cards = self.pane_cards(ctx.input(|i| i.time));
+                let card = cards.iter().find(|c| Some(c.id) == self.active);
+                let place = self.active_tab().map(|t| state::tildify(t.here())).unwrap_or_default();
+                panes::window(ui.painter(), body, card, &place)
+            } else {
+                (body, egui::CornerRadius::ZERO)
+            };
+            self.pane_rect = pane;
+            self.terminal(ui, pane, corners, if blocked { &[] } else { &events });
+            self.draw_toast(ui, pane);
         });
 
         if let Some(step) = self.intro
@@ -4259,10 +4411,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thumbnails_show_the_busiest_lines() {
+        let (y, n) = (true, false);
+        // An answer at the top, an input box at the bottom: the answer wins.
+        assert_eq!(busiest_window(&[y, y, y, n, n, n, n, y], 3), 0);
+        // A tie goes to the latest.
+        assert_eq!(busiest_window(&[y, n, n, n, y], 2), 3);
+        // A window bigger than the screen starts at the top.
+        assert_eq!(busiest_window(&[y, n], 5), 0);
+    }
+
+    #[test]
     fn diff_badge_counts_stay_short() {
         let cases = [(0, "0"), (999, "999"), (1_000, "1k"), (9_731, "9.7k"), (9_999, "9.9k"), (12_480, "12k"), (999_999, "999k"), (1_250_000, "1.2M")];
         for (n, want) in cases {
             assert_eq!(short_count(n), want, "{n}");
         }
     }
+}
+
+/// Where a window of `k` rows starts that holds the most used rows, the
+/// latest such window on a tie.
+fn busiest_window(used: &[bool], k: usize) -> usize {
+    let k = k.clamp(1, used.len().max(1));
+    if used.len() <= k {
+        return 0;
+    }
+    let mut count = used[..k].iter().filter(|u| **u).count();
+    let (mut best, mut at) = (count, 0);
+    for start in 1..=used.len() - k {
+        count = count + used[start + k - 1] as usize - used[start - 1] as usize;
+        if count >= best {
+            (best, at) = (count, start);
+        }
+    }
+    at
+}
+
+/// The smallest a thumbnail draws the terminal. Smaller than this the text
+/// is only texture, so the thumbnail shows the latest lines instead of the
+/// whole screen.
+const THUMB_MIN_SCALE: f32 = 0.42;
+
+/// A tab's terminal in `r`, as it is now: the whole screen if it fits at a
+/// readable size, otherwise its latest lines from the left edge. The PTY
+/// keeps its size; this only paints its grid smaller.
+fn paint_thumbnail(tabs: &[Tab], metrics: Option<&Metrics>, ui: &mut egui::Ui, id: u64, r: Rect, alpha: f32) {
+    let (Some(tab), Some(m)) = (tabs.iter().find(|t| t.id == id), metrics) else { return };
+    let term = tab.session.term.lock();
+    let (cols, rows) = (term.columns(), term.screen_lines());
+    let size = Vec2::new(cols as f32 * m.cell_w, rows as f32 * m.cell_h) + Vec2::splat(PAD * 2.0);
+    let fit = (r.width() / size.x).min(r.height() / size.y).min(1.0);
+    let scale = fit.max(THUMB_MIN_SCALE.min(1.0));
+    // What part of the screen shows, in the terminal's own points.
+    let view = r.size() / scale;
+    let top = if scale > fit {
+        // The lines with the most on them, the latest on a tie: Claude's
+        // last answer rather than the empty space above its input box.
+        let grid = term.grid();
+        let used: Vec<bool> = (0..rows)
+            .map(|line| {
+                let row = &grid[Line(line as i32)];
+                (0..cols).any(|c| !matches!(row[Column(c)].c, ' ' | '\0'))
+            })
+            .collect();
+        let start = busiest_window(&used, (view.y / m.cell_h).floor() as usize);
+        (start as f32 * m.cell_h).clamp(0.0, (size.y - view.y).max(0.0))
+    } else {
+        0.0
+    };
+    let shown = (size * scale).min(r.size());
+    let corner = Pos2::new(if scale > fit { r.left() } else { r.center().x - shown.x / 2.0 }, r.top());
+    let transform = egui::emath::TSTransform::new(corner.to_vec2() - Vec2::new(0.0, top * scale), scale);
+    ui.with_visual_transform(transform, |ui| {
+        let mut painter = ui.painter().clone();
+        painter.set_clip_rect(Rect::from_min_size(Pos2::new(0.0, top), view.min(size)));
+        painter.set_opacity(alpha);
+        let frame = render::Frame { painter: &painter, origin: Pos2::new(PAD, PAD), metrics: m, focused: false };
+        render::paint(&frame, &term);
+    });
 }

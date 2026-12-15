@@ -47,6 +47,12 @@ struct Palette {
     backdrop: Color32,
     /// The scrollback position bar over the terminal.
     scrollbar: Color32,
+    /// Behind the panes in desk mode and the launchpad.
+    desk: Color32,
+    /// A pane's window edge and its title bar's rule.
+    pane_edge: Color32,
+    /// The shadow under a pane.
+    shadow: Color32,
 }
 
 const DARK: Palette = Palette {
@@ -90,6 +96,9 @@ const DARK: Palette = Palette {
     lime: LIME,
     backdrop: Color32::from_black_alpha(150),
     scrollbar: Color32::from_rgba_premultiplied(60, 60, 60, 60),
+    desk: Color32::from_rgb(0x09, 0x0a, 0x0d),
+    pane_edge: Color32::from_rgb(0x2a, 0x2e, 0x37),
+    shadow: Color32::from_black_alpha(170),
 };
 
 const LIGHT: Palette = Palette {
@@ -133,6 +142,9 @@ const LIGHT: Palette = Palette {
     lime: Color32::from_rgb(0x3f, 0x57, 0x00),
     backdrop: Color32::from_black_alpha(90),
     scrollbar: Color32::from_black_alpha(60),
+    desk: Color32::from_rgb(0xe3, 0xe6, 0xeb),
+    pane_edge: Color32::from_rgb(0xc9, 0xce, 0xd6),
+    shadow: Color32::from_black_alpha(45),
 };
 
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
@@ -220,6 +232,15 @@ pub fn backdrop() -> Color32 {
 pub fn scrollbar() -> Color32 {
     p().scrollbar
 }
+pub fn desk() -> Color32 {
+    p().desk
+}
+pub fn pane_edge() -> Color32 {
+    p().pane_edge
+}
+pub fn shadow() -> Color32 {
+    p().shadow
+}
 
 /// A dim color: two thirds of the way from the background to `c`.
 fn dim(c: [u8; 3]) -> [u8; 3] {
@@ -290,7 +311,8 @@ mod tests {
     #[test]
     fn palettes_meet_aa_contrast() {
         for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
-            let surfaces = [("terminal", rgb(p.bg)), ("sidebar", p.sidebar_bg), ("hover", p.sidebar_hover)];
+            let surfaces =
+                [("terminal", rgb(p.bg)), ("sidebar", p.sidebar_bg), ("hover", p.sidebar_hover), ("desk", p.desk)];
             let text = [
                 ("muted", p.muted),
                 ("soft", p.soft),
