@@ -364,7 +364,9 @@ mod tests {
     /// only works if PtyWrite replies make it back to the PTY.
     #[test]
     fn answers_cursor_position_query() {
-        let s = spawn("printf 'abc\\033[6n'; read -s -d R -t 3 reply; printf ' got:%s' \"${reply#*\\[}\"; sleep 2");
+        // Echo goes off before the query, not with `read -s` after it: a
+        // reply that lands before `read` starts would otherwise be echoed.
+        let s = spawn("stty -echo; printf 'abc\\033[6n'; read -d R -t 3 reply; stty echo; printf ' got:%s' \"${reply#*\\[}\"; sleep 2");
         let text = wait_for(&s, "got:");
         assert!(text.contains("abc got:1;4"), "{text}");
     }
