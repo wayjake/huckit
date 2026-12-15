@@ -92,7 +92,9 @@ export default function EncryptionAfterAi() {
 
       <h2>How we're approaching it in Huckit</h2>
       <p>
-        Huckit's next release lists the Claude sessions open on your other Macs. Each Mac writes a small file about its
+        Huckit{" "}
+        <a href="https://github.com/wayjake/huckit/releases/tag/v0.1.0-beta.11">0.1.0-beta.11</a> lists the Claude
+        sessions open on your other Macs (turn it on in Preferences). Each Mac writes a small file about its
         sessions to a folder your Macs share, such as iCloud Drive or a Syncthing folder. The file holds what you asked,
         what Claude said last, and which branch it's on. That means your prompts sit on someone else's server, so we
         designed it for the situation above.
