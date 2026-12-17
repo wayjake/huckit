@@ -65,6 +65,8 @@ pub enum ClaudeLaunch {
     /// shows every folder's. The tab learns which one was picked from the
     /// SessionStart hook.
     Pick,
+    /// A new session that starts on `prompt`, such as a to-do's text.
+    Start { prompt: String },
 }
 
 impl ClaudeLaunch {
@@ -80,7 +82,9 @@ impl ClaudeLaunch {
     /// reads. The inbox hooks always go in.
     pub fn args_with(&self, session: &str, hooks: bool) -> Vec<String> {
         let mut args: Vec<String> = match self {
-            ClaudeLaunch::New | ClaudeLaunch::Worktree { .. } => vec!["--session-id".into(), session.into()],
+            ClaudeLaunch::New | ClaudeLaunch::Worktree { .. } | ClaudeLaunch::Start { .. } => {
+                vec!["--session-id".into(), session.into()]
+            }
             ClaudeLaunch::Fork { parent: Some(parent), .. } => vec![
                 "--resume".into(),
                 parent.clone(),
@@ -109,7 +113,7 @@ impl ClaudeLaunch {
             args.extend(name.clone());
         }
         // The prompt is the one positional argument.
-        if let ClaudeLaunch::Resume { prompt: Some(prompt), .. } = self {
+        if let ClaudeLaunch::Resume { prompt: Some(prompt), .. } | ClaudeLaunch::Start { prompt } = self {
             args.push(prompt.clone());
         }
         args
@@ -698,6 +702,13 @@ mod tests {
         assert!(!idle.contains("Carry on"));
         assert!(idle.contains("\n- loop · /babysit (*/5 * * * *)\n- agent · Explore: find hooks"));
         assert!(resume_prompt(true, None, &stopped).unwrap().contains("stopped too"));
+    }
+
+    #[test]
+    fn start_sends_its_prompt_last() {
+        let args = ClaudeLaunch::Start { prompt: "site: new screenshots".into() }.args("B");
+        assert_eq!(args[..2], ["--session-id", "B"]);
+        assert_eq!(args.last().map(String::as_str), Some("site: new screenshots"));
     }
 
     #[test]

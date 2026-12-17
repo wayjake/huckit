@@ -23,6 +23,7 @@ mod state;
 mod sync;
 mod sync_view;
 mod theme;
+mod todo;
 mod update;
 mod worktree;
 

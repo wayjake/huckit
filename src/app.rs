@@ -39,6 +39,7 @@ use crate::sync::{self, Syncer};
 use crate::sync_view;
 use crate::state::{self, Appearance, Keymap, Saved, SavedTab};
 use crate::theme;
+use crate::todo::{self, Todos};
 use crate::update::{self, Phase, Updater};
 use crate::worktree::{self, DiffStat, Worktree};
 
@@ -297,6 +298,41 @@ enum Dialog {
     Worktree { repo: PathBuf, text: String },
     /// Whether to remove a worktree of `repo`, closing `tabs` (the ones in it).
     RemoveWorktree { repo: PathBuf, wt: Worktree, changes: bool, tabs: Vec<u64>, branch: bool },
+    /// A new to-do in `folder`, for `session` (its ID and folder) if given,
+    /// or new text for the to-do `editing`. `about` names what it's for.
+    Todo { folder: PathBuf, session: Option<(String, PathBuf)>, about: String, text: String, editing: Option<String> },
+}
+
+/// Something done to a to-do from the sidebar, after it's drawn.
+enum TodoAct {
+    /// Check it off, or not.
+    Done(String, bool),
+    Edit(String),
+    Delete(String),
+    /// Start a Claude session on its text.
+    Start(String),
+    /// Open its session again, in a new tab.
+    Resume(String),
+    /// Keep it in the folder, for no session in particular.
+    Unlink(String),
+    /// A new one for the session in tab `id`, or for a folder.
+    Add(u64),
+    AddToFolder(PathBuf),
+    ToggleDone(PathBuf),
+    ClearDone(PathBuf),
+}
+
+/// Where a to-do is listed, which says what clicking it does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TodoPlace {
+    /// Under its session's tab.
+    Tab,
+    /// In the folder, for no session.
+    Folder,
+    /// In the folder, its session's tab closed.
+    Closed,
+    /// Checked off.
+    Done,
 }
 
 pub struct App {
@@ -426,6 +462,10 @@ pub struct App {
     sync_folder_text: String,
     /// The key field in Preferences, as pasted.
     sync_paste: String,
+    /// To-dos, for a project or for one Claude session in it (⌘J).
+    todos: Todos,
+    /// Folders whose checked-off to-dos are listed, not folded into one row.
+    done_shown: Vec<PathBuf>,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -558,6 +598,8 @@ impl App {
             sync_device: None,
             sync_folder_text: String::new(),
             sync_paste: String::new(),
+            todos: Todos::load(),
+            done_shown: Vec::new(),
         };
 
         app.restore(saved);
@@ -1283,6 +1325,128 @@ impl App {
         self.open_dialog(Dialog::Name { tab: id, text, fork: false });
     }
 
+    /// ⌘J: a to-do for the Claude session in tab `id` (the active one if
+    /// None), or for its folder when it has none.
+    fn ask_todo(&mut self, id: Option<u64>) {
+        let Some(tab) = id.map_or_else(|| self.active_tab(), |id| self.tab(id)) else { return };
+        let folder = tab.group.clone();
+        let session = tab.claude_session.clone().filter(|_| tab.is_claude()).map(|s| (s, tab.here().to_path_buf()));
+        let about = if session.is_some() { tab.label() } else { state::folder_name(&folder) };
+        self.open_dialog(Dialog::Todo { folder, session, about, text: String::new(), editing: None });
+    }
+
+    fn ask_folder_todo(&mut self, folder: PathBuf) {
+        let about = state::folder_name(&folder);
+        self.open_dialog(Dialog::Todo { folder, session: None, about, text: String::new(), editing: None });
+    }
+
+    fn ask_edit_todo(&mut self, id: &str) {
+        let Some(t) = self.todos.get(id) else { return };
+        let (folder, text) = (t.folder.clone(), t.text.clone());
+        self.open_dialog(Dialog::Todo { about: state::folder_name(&folder), folder, session: None, text, editing: Some(id.to_string()) });
+    }
+
+    /// Whether a tab has this Claude session open.
+    fn session_open(&self, session: &str) -> bool {
+        self.tabs.iter().any(|t| t.claude_session.as_deref() == Some(session))
+    }
+
+    /// A new tab with Claude started on the to-do's text, which then
+    /// belongs to that session.
+    fn start_todo(&mut self, id: &str) {
+        let Some(t) = self.todos.get(id) else { return };
+        let (folder, prompt) = (t.folder.clone(), t.text.clone());
+        if !folder.is_dir() {
+            self.toast(format!("{} isn't there anymore", state::tildify(&folder)));
+            return;
+        }
+        let Some(tab) = self.spawn(folder, Launch::Claude(ClaudeLaunch::Start { prompt })) else { return };
+        let session = self.tab(tab).and_then(|t| t.claude_session.clone().map(|s| (s, t.here().to_path_buf())));
+        if self.todos.link(id, session) {
+            self.todos.save();
+        }
+    }
+
+    /// Opens the to-do's session again, in a new tab. If its conversation
+    /// is gone, the to-do stays, for the folder.
+    fn resume_todo(&mut self, id: &str) {
+        let Some(t) = self.todos.get(id) else { return };
+        let Some(session) = t.session.clone() else { return };
+        if let Some(open) = self.tabs.iter().find(|t| t.claude_session.as_deref() == Some(&session)).map(|t| t.id) {
+            self.activate(open);
+            return;
+        }
+        let cwd = t.cwd.clone().filter(|c| c.is_dir()).unwrap_or_else(|| t.folder.clone());
+        let exists = claude::transcript_path(&cwd, &session).is_some_and(|p| p.exists());
+        if !exists || !cwd.is_dir() {
+            self.todos.link(id, None);
+            self.todos.save();
+            self.toast("That session's conversation is gone. The to-do stays, for the folder.".into());
+            return;
+        }
+        self.spawn(cwd, Launch::Claude(ClaudeLaunch::Resume { session, prompt: None }));
+    }
+
+    fn todo_act(&mut self, act: TodoAct) {
+        let changed = match act {
+            TodoAct::Done(id, done) => {
+                let text = self.todos.get(&id).map(|t| t.text.clone()).unwrap_or_default();
+                let changed = self.todos.set_done(&id, done);
+                if changed && done {
+                    self.toast(format!("Done: {}", truncate(&text, 60)));
+                }
+                changed
+            }
+            TodoAct::Edit(id) => {
+                self.ask_edit_todo(&id);
+                false
+            }
+            TodoAct::Delete(id) => self.todos.remove(&id),
+            TodoAct::Start(id) => {
+                self.start_todo(&id);
+                false
+            }
+            TodoAct::Resume(id) => {
+                self.resume_todo(&id);
+                false
+            }
+            TodoAct::Unlink(id) => self.todos.link(&id, None),
+            TodoAct::Add(tab) => {
+                self.ask_todo(Some(tab));
+                false
+            }
+            TodoAct::AddToFolder(folder) => {
+                self.ask_folder_todo(folder);
+                false
+            }
+            TodoAct::ToggleDone(folder) => {
+                match self.done_shown.iter().position(|f| *f == folder) {
+                    Some(i) => {
+                        self.done_shown.remove(i);
+                    }
+                    None => self.done_shown.push(folder),
+                }
+                false
+            }
+            TodoAct::ClearDone(folder) => self.todos.clear_done(&folder),
+        };
+        if changed {
+            self.todos.save();
+        }
+    }
+
+    /// The sidebar's folders: every one with tabs, then those with only
+    /// to-dos left, which have no ⌘ number.
+    fn sidebar_folders(&self) -> Vec<(PathBuf, Vec<u64>)> {
+        let mut list = self.folders();
+        for folder in self.todos.open_folders() {
+            if !list.iter().any(|(f, _)| *f == folder) {
+                list.push((folder, Vec::new()));
+            }
+        }
+        list
+    }
+
     fn open_dialog(&mut self, dialog: Dialog) {
         // The intro is up; one thing at a time.
         if self.intro.is_some() {
@@ -1756,6 +1920,41 @@ impl App {
                     }
                 }
             }
+            Dialog::Todo { folder, session, about, text, editing } => {
+                let place = state::folder_name(folder);
+                let (title, note, action, alt) = match (editing.is_some(), session.is_some()) {
+                    (true, _) => ("Edit to-do".to_string(), "Leave it empty to keep it as it was.".to_string(), "Save", None),
+                    (false, true) => (
+                        format!("To-do for “{}”", truncate(about, 48)),
+                        "Listed under this session until you check it off, even after its tab closes.".to_string(),
+                        "Add",
+                        Some(format!("add to {place} instead")),
+                    ),
+                    (false, false) => (
+                        format!("To-do for {}", truncate(about, 48)),
+                        format!("Listed under {place} until you check it off. Its menu can start a Claude session on it."),
+                        "Add",
+                        None,
+                    ),
+                };
+                match dialog::ask_text(ctx, &title, &note, "What's left to do?", action, alt.as_deref(), text) {
+                    Outcome::Open => {}
+                    Outcome::Cancel => return,
+                    Outcome::Done(to_folder) => {
+                        let changed = match editing {
+                            Some(id) => self.todos.edit(id, text),
+                            None => {
+                                let session = if to_folder { None } else { session.clone() };
+                                self.todos.add(folder, text, session).is_some()
+                            }
+                        };
+                        if changed {
+                            self.todos.save();
+                        }
+                        return;
+                    }
+                }
+            }
         }
         self.dialog = Some(open);
     }
@@ -1848,6 +2047,8 @@ impl App {
         let mut moved_to: Vec<PathBuf> = Vec::new();
         let mut session_changed = false;
         let mut switched: Vec<u64> = Vec::new();
+        // Sessions whose ID changed (`/clear`), old and new.
+        let mut relinked: Vec<(String, String)> = Vec::new();
         let window_focused = self.window_focused;
         let active = self.active;
         // Turns that just ended, and how: news for the others in the checkout.
@@ -1885,6 +2086,9 @@ impl App {
             {
                 tab.status_at = Some(hook.changed_at);
                 if hook.session_id.is_some() && hook.session_id != tab.claude_session {
+                    if let (Some(old), Some(new)) = (&tab.claude_session, &hook.session_id) {
+                        relinked.push((old.clone(), new.clone()));
+                    }
                     tab.claude_session = hook.session_id;
                     session_changed = true;
                     switched.push(tab.id);
@@ -1977,6 +2181,20 @@ impl App {
         if session_changed {
             self.mark_dirty();
         }
+        // A session's to-dos go with it: to its new ID after /clear, and to
+        // the folder its tab is in now.
+        let mut todos_changed = false;
+        for (old, new) in &relinked {
+            todos_changed |= self.todos.relink(old, new);
+        }
+        for tab in &self.tabs {
+            if let Some(session) = &tab.claude_session {
+                todos_changed |= self.todos.follow(session, &tab.group, tab.here());
+            }
+        }
+        if todos_changed {
+            self.todos.save();
+        }
         // ⌘R can pick a session another tab already has open. Two Claudes
         // writing one conversation get tangled, so say so.
         for id in switched {
@@ -2037,7 +2255,7 @@ impl App {
         let ago = |t: Option<SystemTime>| t.map(|t| overview::short_age(wall.duration_since(t).unwrap_or_default()));
         let needs: Vec<String> = overview::needs_you(&board.items).iter().map(|i| format!("{} {:?}", i.label, ago(i.waiting_since))).collect();
         let running: Vec<String> = overview::running(&board.items).iter().map(|i| format!("{} {:?}", i.label, ago(i.busy_since))).collect();
-        out.push_str(&format!("=== fleet folded={} needs_you={needs:?} running={running:?}\n", self.fleet_folded));
+        out.push_str(&format!("=== fleet folded={} needs_you={needs:?} running={running:?} todos={}\n", self.fleet_folded, self.todos.open_count()));
         out.push_str(&format!(
             "=== user_hooks installed={} declined={} unreported={:?}\n",
             self.user_hooks,
@@ -2072,10 +2290,26 @@ impl App {
             Some(Dialog::RemoveWorktree { wt, changes, tabs, branch, .. }) => {
                 format!("remove-worktree {} changes={changes} tabs={} branch={branch}", wt.name(), tabs.len())
             }
+            Some(Dialog::Todo { folder, session, text, editing, .. }) => {
+                format!("todo folder={} session={:?} editing={} text={text:?}", state::folder_name(folder), session.as_ref().map(|s| &s.0), editing.is_some())
+            }
         };
         let trees: Vec<String> = self.worktrees.values().flatten().map(Worktree::name).collect();
         out.push_str(&format!("=== worktrees {trees:?}\n"));
         out.push_str(&format!("=== dialog {dialog}\n"));
+        let folders: Vec<String> = self.sidebar_folders().iter().map(|(f, ids)| format!("{} ({} tabs)", state::folder_name(f), ids.len())).collect();
+        out.push_str(&format!("=== sidebar folders {folders:?}\n"));
+        for t in &self.todos.items {
+            let open = t.session.as_deref().is_some_and(|s| self.session_open(s));
+            out.push_str(&format!(
+                "=== todo {:?} folder={} done={} session={:?} tab_open={open} cwd={:?}\n",
+                t.text,
+                state::folder_name(&t.folder),
+                t.done.is_some(),
+                t.session,
+                t.cwd.as_deref().map(state::tildify),
+            ));
+        }
         out.push_str(&format!("=== intro {:?} pick={:?} keymap={:?}\n", self.intro, self.intro_pick, self.keymap));
         let recent: Vec<String> = self.recent_folders.iter().map(|p| state::tildify(p)).collect();
         out.push_str(&format!("=== recent {recent:?}\n"));
@@ -2210,6 +2444,9 @@ impl App {
             // The editor has its own ⌘L (changed files only, or all).
             Key::L if self.active_tab().is_some_and(|t| t.editor_running) => return false,
             Key::L => self.toggle_launchpad(ctx),
+            // The editor's ⌘J is the next change.
+            Key::J if self.active_tab().is_some_and(|t| t.editor_running) => return false,
+            Key::J => self.ask_todo(None),
             Key::Backslash => self.toggle_desk(),
             Key::T if m.shift => self.new_shell_at_start(),
             Key::T => self.new_shell(),
@@ -2477,7 +2714,10 @@ impl App {
         let mut show_all: Option<u64> = None;
         let mut jump: Option<(u64, usize)> = None;
         let mut copy: Option<String> = None;
+        let mut todo_act: Option<TodoAct> = None;
         let active_group = self.active_tab().map(|t| t.group.clone());
+        // Folders with only to-dos come after these, with no ⌘ number.
+        let numbered = self.folders().len().min(9);
         let width = ui.available_width();
         // Everything below scales with the sidebar's own zoom (⌘= over it).
         let z = self.sidebar_zoom;
@@ -2485,7 +2725,7 @@ impl App {
         let s = |v: f32| (v * z * 8.0).round() / 8.0;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (n, (folder, ids)) in self.folders().into_iter().enumerate() {
+            for (n, (folder, ids)) in self.sidebar_folders().into_iter().enumerate() {
                 let is_active_folder = active_group.as_ref() == Some(&folder);
                 let collapsed = self.collapsed_folders.contains(&folder);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(24.0)), Sense::click());
@@ -2497,7 +2737,7 @@ impl App {
                 let is_repo = folder.join(".git").is_dir();
                 // Uncommitted changes in the repo's own checkout: +added −removed,
                 // just left of the ⌘N shortcut. Clicking it shows them.
-                let shortcut_room = if n < 9 { s(40.0) } else { 10.0 };
+                let shortcut_room = if n < numbered { s(40.0) } else { 10.0 };
                 let stat = self.diff_stats.get(&folder).copied().filter(|_| is_repo);
                 let badge = stat.map(|stat| {
                     let font = FontId::proportional(s(11.0));
@@ -2540,7 +2780,7 @@ impl App {
                 if collapsed {
                     draw_disclosure(painter, Pos2::new(name_rect.right() + s(9.0), rect.center().y), false, z);
                 }
-                if n < 9 {
+                if n < numbered {
                     painter.text(
                         rect.right_center() - Vec2::new(10.0, 0.0),
                         Align2::RIGHT_CENTER,
@@ -2572,6 +2812,10 @@ impl App {
                     }
                     if is_repo && ui.button("New worktree with Claude…  ⌘⇧E").clicked() {
                         worktree_in = Some(folder.clone());
+                    }
+                    ui.separator();
+                    if ui.button("Add a to-do…").clicked() {
+                        todo_act = Some(TodoAct::AddToFolder(folder.clone()));
                     }
                 });
 
@@ -2649,6 +2893,18 @@ impl App {
                             toggle = Some(id);
                         } else {
                             clicked = Some(id);
+                        }
+                    }
+                    // Its to-dos, whether or not its prompts are listed.
+                    if let Some(session) = tab.claude_session.as_deref() {
+                        for t in self.todos.for_session(session) {
+                            let (resp, checked) = draw_todo(ui, s(42.0), t, TodoPlace::Tab, z);
+                            if checked {
+                                todo_act = Some(TodoAct::Done(t.id.clone(), true));
+                            } else if resp.clicked() {
+                                todo_act = Some(TodoAct::Edit(t.id.clone()));
+                            }
+                            todo_menu(&resp, t, TodoPlace::Tab, &mut todo_act);
                         }
                     }
                     // The open session shows what it runs on, unless its list is folded away.
@@ -2734,6 +2990,9 @@ impl App {
                         }
                         if ui.button("Rename…").clicked() {
                             rename = Some(id);
+                        }
+                        if ui.button("Add a to-do…  ⌘J").clicked() {
+                            todo_act = Some(TodoAct::Add(id));
                         }
                         if ui.button("Close  ⌘W").clicked() {
                             close = Some(id);
@@ -2863,6 +3122,57 @@ impl App {
                         });
                     }
                 }
+                if !collapsed {
+                    // The folder's own to-dos, and those whose tab closed.
+                    let open_session = |s: &str| self.session_open(s);
+                    for t in self.todos.in_folder(&folder, open_session) {
+                        let place = if t.session.is_some() { TodoPlace::Closed } else { TodoPlace::Folder };
+                        let (resp, checked) = draw_todo(ui, s(22.0), t, place, z);
+                        if checked {
+                            todo_act = Some(TodoAct::Done(t.id.clone(), true));
+                        } else if resp.clicked() {
+                            todo_act = Some(if place == TodoPlace::Closed { TodoAct::Resume(t.id.clone()) } else { TodoAct::Edit(t.id.clone()) });
+                        }
+                        todo_menu(&resp, t, place, &mut todo_act);
+                    }
+                    // Checked off: folded into one row that lists them.
+                    let done = self.todos.done_in(&folder);
+                    if !done.is_empty() {
+                        let shown = self.done_shown.contains(&folder);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
+                        let painter = ui.painter();
+                        if resp.hovered() {
+                            painter.rect_filled(rect, 4.0, theme::sidebar_hover());
+                        }
+                        draw_disclosure(painter, rect.left_center() + Vec2::new(s(22.0), 0.0), shown, z);
+                        let color = if resp.hovered() { theme::text() } else { theme::muted() };
+                        painter.text(
+                            rect.left_center() + Vec2::new(s(34.0), 0.0),
+                            Align2::LEFT_CENTER,
+                            format!("{} done", done.len()),
+                            FontId::proportional(s(11.5)),
+                            color,
+                        );
+                        let resp = resp.on_hover_text(if shown { "Click to fold these away" } else { "Click to list the to-dos you checked off" });
+                        if resp.clicked() {
+                            todo_act = Some(TodoAct::ToggleDone(folder.clone()));
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Clear done to-dos").clicked() {
+                                todo_act = Some(TodoAct::ClearDone(folder.clone()));
+                            }
+                        });
+                        if shown {
+                            for t in done {
+                                let (resp, checked) = draw_todo(ui, s(22.0), t, TodoPlace::Done, z);
+                                if checked {
+                                    todo_act = Some(TodoAct::Done(t.id.clone(), false));
+                                }
+                                todo_menu(&resp, t, TodoPlace::Done, &mut todo_act);
+                            }
+                        }
+                    }
+                }
                 ui.add_space(s(8.0));
             }
         });
@@ -2914,6 +3224,9 @@ impl App {
         if let Some(text) = copy {
             ui.ctx().copy_text(text);
             self.toast("Copied prompt".into());
+        }
+        if let Some(act) = todo_act {
+            self.todo_act(act);
         }
         if let Some(id) = clicked {
             self.activate(id);
@@ -3084,18 +3397,26 @@ impl App {
         let part = |job: &mut egui::text::LayoutJob, text: &str, color: Color32| {
             job.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
         };
-        if waiting.is_empty() && running.is_empty() {
-            part(&mut job, "ALL QUIET", theme::muted());
-        } else {
-            if !waiting.is_empty() {
-                part(&mut job, &format!("{} NEEDS YOU", waiting.len()), theme::lime());
-            }
-            if !waiting.is_empty() && !running.is_empty() {
+        // Open to-dos are counted here; the sidebar lists them.
+        let todos = self.todos.open_count();
+        let mut parts: Vec<(String, Color32)> = Vec::new();
+        if !waiting.is_empty() {
+            parts.push((format!("{} NEEDS YOU", waiting.len()), theme::lime()));
+        }
+        if !running.is_empty() {
+            parts.push((format!("{} RUNNING", running.len()), theme::soft()));
+        }
+        if parts.is_empty() {
+            parts.push(("ALL QUIET".into(), theme::muted()));
+        }
+        if todos > 0 {
+            parts.push((format!("{todos} TO-DO"), theme::soft()));
+        }
+        for (i, (text, color)) in parts.iter().enumerate() {
+            if i > 0 {
                 part(&mut job, "  ·  ", theme::muted());
             }
-            if !running.is_empty() {
-                part(&mut job, &format!("{} RUNNING", running.len()), theme::soft());
-            }
+            part(&mut job, text, *color);
         }
         job.wrap = egui::text::TextWrapping::truncate_at_width(width - s(24.0));
         let galley = painter.layout_job(job);
@@ -4280,6 +4601,117 @@ fn is_inherited(p: &prompts::Prompt, forked_at: Option<&str>) -> bool {
 }
 
 /// A small triangle: pointing right when collapsed, down when open.
+/// One to-do in the sidebar: a box at `x` to check it off, then its text,
+/// and on the right how old it is, or that its session can be resumed.
+/// Returns the row, and whether its box was clicked.
+fn draw_todo(ui: &mut egui::Ui, x: f32, t: &todo::Todo, place: TodoPlace, z: f32) -> (egui::Response, bool) {
+    let s = |v: f32| (v * z * 8.0).round() / 8.0;
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, 4.0, theme::sidebar_hover());
+    }
+    let done = place == TodoPlace::Done;
+    let check = Rect::from_center_size(Pos2::new(rect.left() + x, rect.center().y), Vec2::splat(s(10.0)));
+    let target = check.expand(s(4.0));
+    let on_check = resp.hover_pos().is_some_and(|p| target.contains(p));
+    let edge = if on_check { theme::text() } else if done { theme::muted() } else { theme::claude() };
+    painter.rect_stroke(check, 2.0, Stroke::new(1.2, edge), egui::StrokeKind::Inside);
+    // A tick when it's done, and a faint one over an open box as a hint.
+    if done || on_check {
+        let c = check.center();
+        let d = check.width() * 0.32;
+        let tick = vec![c + Vec2::new(-d, 0.0), c + Vec2::new(-d * 0.25, d * 0.8), c + Vec2::new(d, -d * 0.9)];
+        let color = if done { theme::done() } else { theme::muted() };
+        painter.add(egui::Shape::line(tick, Stroke::new(1.4, color)));
+    }
+    let note = match place {
+        TodoPlace::Closed => Some("resume".to_string()),
+        TodoPlace::Done => None,
+        _ => Some(overview::age(Duration::from_secs(todo::now_secs().saturating_sub(t.created)))),
+    };
+    let mut right = s(8.0);
+    if let Some(note) = note {
+        let g = painter.layout_no_wrap(note, FontId::proportional(s(10.5)), theme::muted());
+        painter.galley(Pos2::new(rect.right() - right - g.size().x, rect.center().y - g.size().y / 2.0), g.clone(), theme::muted());
+        right += g.size().x + s(6.0);
+    }
+    let color = if done {
+        theme::muted()
+    } else if resp.hovered() && !on_check {
+        theme::text()
+    } else {
+        theme::soft()
+    };
+    let mut format = egui::TextFormat::simple(FontId::proportional(s(11.5)), color);
+    if done {
+        format.strikethrough = Stroke::new(1.0, theme::muted());
+    }
+    let mut job = egui::text::LayoutJob::single_section(t.text.clone(), format);
+    let text_x = check.right() + s(7.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - right - text_x);
+    let galley = painter.layout_job(job);
+    painter.galley(Pos2::new(text_x, rect.center().y - galley.size().y / 2.0), galley, color);
+    if on_check {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let added = match overview::age(Duration::from_secs(todo::now_secs().saturating_sub(t.created))).as_str() {
+        "now" => "just now".to_string(),
+        age => format!("{age} ago"),
+    };
+    let tip = match place {
+        TodoPlace::Tab => format!("{}\n\nAdded {added}. Check the box when it's done; click to edit it.", t.text),
+        TodoPlace::Folder => format!("{}\n\nAdded {added}. Check the box when it's done; click to edit it. Its menu can start a Claude session on it.", t.text),
+        TodoPlace::Closed => format!("{}\n\nAdded {added}, in a session whose tab is closed. Click to resume that session.", t.text),
+        TodoPlace::Done => format!("{}\n\nDone. Click the box to bring it back.", t.text),
+    };
+    let checked = resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| target.contains(p));
+    (resp.on_hover_text(tip), checked)
+}
+
+/// A to-do's right-click menu.
+fn todo_menu(resp: &egui::Response, t: &todo::Todo, place: TodoPlace, act: &mut Option<TodoAct>) {
+    resp.context_menu(|ui| {
+        let id = || t.id.clone();
+        match place {
+            TodoPlace::Done => {
+                if ui.button("Not done").clicked() {
+                    *act = Some(TodoAct::Done(id(), false));
+                }
+            }
+            _ => {
+                if ui.button("Done").clicked() {
+                    *act = Some(TodoAct::Done(id(), true));
+                }
+                if ui.button("Edit…").clicked() {
+                    *act = Some(TodoAct::Edit(id()));
+                }
+            }
+        }
+        match place {
+            TodoPlace::Folder => {
+                if ui.button("Start a Claude session on it").clicked() {
+                    *act = Some(TodoAct::Start(id()));
+                }
+            }
+            TodoPlace::Closed => {
+                if ui.button("Resume its session").clicked() {
+                    *act = Some(TodoAct::Resume(id()));
+                }
+            }
+            _ => {}
+        }
+        if matches!(place, TodoPlace::Tab | TodoPlace::Closed) && ui.button("Keep it for the folder, not this session").clicked() {
+            *act = Some(TodoAct::Unlink(id()));
+        }
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            *act = Some(TodoAct::Delete(id()));
+        }
+    });
+}
+
 fn draw_disclosure(painter: &egui::Painter, c: Pos2, open: bool, zoom: f32) {
     let points = if open {
         vec![c + Vec2::new(-3.5, -2.0) * zoom, c + Vec2::new(3.5, -2.0) * zoom, c + Vec2::new(0.0, 2.5) * zoom]

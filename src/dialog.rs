@@ -1,6 +1,6 @@
 //! Small windows that ask something before a tab opens: which folder a new
 //! tab goes in (⌘N), what to call a fork (⌘D) or a worktree (⌘⇧E). Also
-//! renaming a tab, and confirming a worktree's removal.
+//! renaming a tab, writing a to-do (⌘J), and confirming a worktree's removal.
 //!
 //! While one is open the terminal gets no keys. Enter, Esc, the arrows and
 //! Tab are taken here before the text field sees them, so a single-line
@@ -234,12 +234,30 @@ fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui
 
 /// Ask for a name. `action` labels the button ("Fork", "Rename").
 pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, action: &str, text: &mut String) -> Outcome<()> {
+    match ask_text(ctx, title, note, placeholder, action, None, text) {
+        Outcome::Open => Outcome::Open,
+        Outcome::Cancel => Outcome::Cancel,
+        Outcome::Done(_) => Outcome::Done(()),
+    }
+}
+
+/// Ask for a line of text. Done says whether it was ⌘Enter, which does
+/// `alt` instead when given (its hint at the bottom).
+pub fn ask_text(
+    ctx: &egui::Context,
+    title: &str,
+    note: &str,
+    placeholder: &str,
+    action: &str,
+    alt: Option<&str>,
+    text: &mut String,
+) -> Outcome<bool> {
     let keys = take_keys(ctx);
     if keys.escape {
         return Outcome::Cancel;
     }
     if keys.enter || keys.cmd_enter {
-        return Outcome::Done(());
+        return Outcome::Done(keys.cmd_enter && alt.is_some());
     }
     let ((ok, cancel), outside) = modal(ctx, WIDTH, |ui| {
         heading(ui, title);
@@ -252,7 +270,12 @@ pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, act
                 let ok = ui.add(egui::Button::new(RichText::new(action).strong().color(theme::sidebar_bg())).fill(theme::claude())).clicked();
                 let cancel = ui.button("Cancel").clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("⏎ {}   Esc cancel", action.to_lowercase())).small().color(theme::muted()));
+                    let mut keys = format!("⏎ {}", action.to_lowercase());
+                    if let Some(alt) = alt {
+                        keys.push_str(&format!("   ⌘⏎ {alt}"));
+                    }
+                    keys.push_str("   Esc cancel");
+                    ui.label(RichText::new(keys).small().color(theme::muted()));
                 });
                 (ok, cancel)
             })
@@ -261,7 +284,7 @@ pub fn name(ctx: &egui::Context, title: &str, note: &str, placeholder: &str, act
         .inner
     });
     if ok {
-        Outcome::Done(())
+        Outcome::Done(false)
     } else if cancel || outside {
         Outcome::Cancel
     } else {
