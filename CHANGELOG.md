@@ -10,6 +10,27 @@ the release is about. What's new and the GitHub release notes
 (wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
 a line on its own is a paragraph.
 
+## 0.1.0-beta.12 · 2026-12-17
+
+To-dos that stay with a Claude session, or with a project, until you check
+them off, so a long run doesn't lose its thread.
+
+- **To-dos (⌘J).** In a Claude tab, ⌘J adds a to-do for that session. It's
+  listed under its tab, even with the prompts folded, comes back after a
+  restart, and follows the session through `/clear`. In a shell tab, or
+  with ⌘Enter in the box, it's for the project instead. Right-click a
+  folder or a tab to add one there too.
+- **Pick up where you left off.** When a session's tab closes, its to-dos
+  stay in the folder marked **resume**: click one to open the session
+  again. A project's own to-do can start a new Claude session on its text,
+  from its menu. A folder with to-dos left stays in the sidebar after its
+  last tab closes.
+- **Check them off.** Done to-dos fold into one **N done** row, where you
+  can bring one back or clear them. The panel at the bottom of the sidebar
+  counts what's left.
+- **Your other Macs** now says so when Huckit can't open the shared
+  folder, and how to let it in, instead of showing no Macs.
+
 ## 0.1.0-beta.11 · 2026-12-15
 
 See the Claude sessions open on your other Macs, and move between panes the
