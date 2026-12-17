@@ -256,8 +256,19 @@ fn claude(ui: &mut egui::Ui) {
             ("⌘⇧E", "Start Claude in a new git worktree of this repo, after naming it."),
             ("⌘D", "Fork this session into a new tab, after naming it. The new tab has the whole conversation; the original carries on untouched."),
             ("⌘P", "Show or hide the panel of everything you've asked this session, with times."),
+            ("⌘J", "Add a to-do for this session. ⌘Enter in the box adds it to the folder instead."),
             ("⇧Enter", "A new line in your prompt, without sending it."),
         ],
+    );
+    section(ui, "To-dos");
+    para(
+        ui,
+        "A to-do is something you mean to come back to. One for a session is listed under its tab, even \
+         while its prompts are folded, and stays after the tab closes: click it then to resume the session. \
+         One for a folder (right-click the folder, or ⌘J in a shell tab) is listed under the folder; its \
+         menu can start a Claude session on it. Check the box when it's done. Done to-dos fold into one \
+         row, where you can bring one back. A folder with to-dos left stays in the sidebar after its last \
+         tab closes.",
     );
     section(ui, "Finding what you asked");
     para(
@@ -426,6 +437,7 @@ fn all_keys(ui: &mut egui::Ui) {
             ("⌘O", "Edit files in this tab's folder."),
             ("⌘D", "Fork the Claude session into a new tab."),
             ("⌘P", "Show or hide what you asked this Claude session."),
+            ("⌘J", "Add a to-do for this session, or for the folder in a shell tab. Not in an editor tab, which keeps its own ⌘J."),
             ("⌘W", "Close the tab."),
             ("⌘1 … ⌘9", "Jump to a folder (⌘9 is the last one)."),
             ("⌃Tab  ⌃⇧Tab", "The switcher: hold ⌃ and tap Tab through every pane, the last used first. Let go of ⌃ to go there."),

@@ -44,6 +44,9 @@ an update.
   untouched.
 - You remember what you asked. Each Claude tab lists your prompts under it.
   Click one to scroll back to where you asked it, or press ⌘P for the full text.
+- You don't lose the thread on a long run. ⌘J adds a to-do to a session or a
+  project, and it stays in the sidebar until you check it off, even after the
+  tab closes.
 - Sessions in the same repo don't work against each other. When one commits,
   switches the branch, or finishes a turn in a shared checkout, Huckit tells
   the others there, and a session waiting on you whose branch changed says
@@ -105,6 +108,7 @@ cargo run --release -- --claude .       # also opens a Claude session here
 | ⌘O | Edit files in the current tab's folder (see [Editor](#editor)) |
 | ⌘D | Fork the current Claude session into a new tab, after asking what to call it |
 | ⌘P | Show or hide the panel of what you asked this Claude session |
+| ⌘J | Add a to-do for this Claude session, or for the folder in a shell tab. ⌘Enter in the box adds it to the folder instead. An editor tab keeps its own ⌘J |
 | ⌘W | Close tab |
 | ⌘1 … ⌘9 | Jump to folder (⌘9 is the last one) |
 | ⌃Tab / ⌃⇧Tab | The switcher: hold ⌃ and tap Tab (⇧Tab goes back) through every pane, the most recently used first; let go of ⌃ to go there. A quick ⌃Tab flips between the last two |
@@ -393,6 +397,21 @@ iCloud encrypts the folder end to end as well: System Settings › your name ›
 iCloud › Advanced Data Protection. It asks you to set up a recovery contact
 or recovery key first, because Apple can't recover your data for you with
 it on. Huckit encrypts its files either way.
+
+**To-dos.** ⌘J adds a to-do for the Claude session in this tab, or for the
+folder in a shell tab; right-click a folder or a tab to add one there. A
+session's to-dos are listed under its tab, even while its prompts are
+folded. They're tied to the session's ID, so they come back after a restart
+and follow it through `/clear`, and a fork doesn't take them. When the tab
+closes, they stay in the folder marked **resume**: click one to open the
+session again in a new tab. A folder's own to-dos are listed under it, and
+**Start a Claude session on it** in a to-do's menu opens Claude with its
+text as the first prompt; the to-do then belongs to that session. Check the
+box when it's done. Done to-dos fold into one **N done** row; click it to
+list them and uncheck one to bring it back, or right-click it to clear
+them. A folder with to-dos left stays in the sidebar after its last tab
+closes, below the others and with no ⌘ number. The fleet panel's header
+counts the open ones (`3 TO-DO`). They're kept in `<data dir>/todos.json`.
 
 **What you asked.** Each Claude tab in the sidebar has your prompts listed
 under it, one line each: the latest eight, with "⋯ N earlier" for the rest.
