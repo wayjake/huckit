@@ -28,6 +28,21 @@ pub struct SyncPrefs<'a> {
     pub no_folder: bool,
 }
 
+/// The Linear section's state. `paste` is the key field's text, kept
+/// between frames by the caller.
+pub struct LinearPrefs<'a> {
+    /// The workspace and your name in it, once connected.
+    pub connected: Option<(String, String)>,
+    pub paste: &'a mut String,
+    /// A pasted key is being checked.
+    pub connecting: bool,
+    /// The last sync's error, or why the key couldn't be read.
+    pub error: Option<String>,
+    /// How long ago the last sync worked ("2m"), and which folders sync.
+    pub synced: Option<String>,
+    pub links: Vec<String>,
+}
+
 pub enum Outcome {
     Open,
     Close,
@@ -57,6 +72,10 @@ pub enum Outcome {
     CopySyncKey,
     /// Use the key pasted from another Mac.
     UseSyncKey(String),
+    /// Check this Linear API key and connect with it.
+    ConnectLinear(String),
+    /// Forget the Linear key and what's linked.
+    DisconnectLinear,
     Intro,
 }
 
@@ -81,6 +100,7 @@ pub fn show(
     session_news: bool,
     start_folder: &mut String,
     sync: SyncPrefs,
+    linear: LinearPrefs,
 ) -> Outcome {
     // ↑ ↓ pick the editor keys, until Tab has put the keyboard on a control:
     // then egui moves between controls with them, and Space picks.
@@ -236,6 +256,11 @@ pub fn show(
                 outcome = o;
             }
 
+            heading(ui, "Linear");
+            if let Some(o) = linear_section(ui, linear) {
+                outcome = o;
+            }
+
             heading(ui, "Intro");
             if ui.button("Show the intro again").clicked() {
                 outcome = Outcome::Intro;
@@ -323,6 +348,55 @@ fn sync_section(ui: &mut egui::Ui, sync: SyncPrefs) -> Option<Outcome> {
         ui,
         "For more protection in iCloud Drive, turn on Advanced Data Protection: System Settings › your name › \
              iCloud › Advanced Data Protection. iCloud then encrypts the folder end to end as well.",
+    );
+    outcome
+}
+
+fn linear_section(ui: &mut egui::Ui, linear: LinearPrefs) -> Option<Outcome> {
+    let mut outcome = None;
+    match &linear.connected {
+        Some((workspace, name)) => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Connected to {workspace} as {name}")).size(13.0).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Disconnect").clicked() {
+                        outcome = Some(Outcome::DisconnectLinear);
+                    }
+                });
+            });
+            let synced = match (&linear.synced, linear.links.is_empty()) {
+                (_, true) => "No folder syncs yet. Right-click a folder in the sidebar to pick its Linear project.".to_string(),
+                (Some(ago), false) => format!("Syncing {}. Last synced {ago}.", linear.links.join(", ")),
+                (None, false) => format!("Syncing {}.", linear.links.join(", ")),
+            };
+            help(ui, &synced);
+        }
+        None => {
+            ui.add(egui::TextEdit::singleline(linear.paste).hint_text("Paste a personal API key (lin_api_…)").password(true).desired_width(f32::INFINITY));
+            ui.add_enabled_ui(!linear.paste.trim().is_empty() && !linear.connecting, |ui| {
+                let label = if linear.connecting { "Connecting…" } else { "Connect" };
+                if ui.button(label).clicked() {
+                    outcome = Some(Outcome::ConnectLinear(linear.paste.clone()));
+                }
+            });
+            help(
+                ui,
+                "Make a key in Linear under Settings › Security & access › Personal API keys. It works in the \
+                     workspace it was made in, and Huckit keeps it in your keychain.",
+            );
+        }
+    }
+    if let Some(error) = &linear.error {
+        // Errors are worded to follow "Couldn't sync with Linear:".
+        let mut shown: String = error.chars().take(1).flat_map(char::to_uppercase).chain(error.chars().skip(1)).collect();
+        shown.push('.');
+        ui.label(RichText::new(shown).size(12.0).color(theme::needs_input()));
+    }
+    help(
+        ui,
+        "A folder synced with a Linear project lists the open issues assigned to you there as to-dos. Send a \
+             to-do to Linear from its menu to make it an issue, assigned to you. Titles and checking off sync \
+             both ways, about once a minute.",
     );
     outcome
 }
