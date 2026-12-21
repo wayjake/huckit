@@ -46,7 +46,8 @@ an update.
   Click one to scroll back to where you asked it, or press ⌘P for the full text.
 - You don't lose the thread on a long run. ⌘J adds a to-do to a session or a
   project, and it stays in the sidebar until you check it off, even after the
-  tab closes.
+  tab closes. Link a project to Linear and the issues assigned to you there
+  sync with it.
 - Sessions in the same repo don't work against each other. When one commits,
   switches the branch, or finishes a turn in a shared checkout, Huckit tells
   the others there, and a session waiting on you whose branch changed says
@@ -412,6 +413,27 @@ list them and uncheck one to bring it back, or right-click it to clear
 them. A folder with to-dos left stays in the sidebar after its last tab
 closes, below the others and with no ⌘ number. The fleet panel's header
 counts the open ones (`3 TO-DO`). They're kept in `<data dir>/todos.json`.
+
+**Linear.** To sync to-dos with Linear, paste a personal API key under
+**Linear** in Preferences (make one in Linear under Settings › Security &
+access › Personal API keys). The key works in the workspace it was made in,
+and Huckit keeps it in your keychain. Then right-click a folder and choose
+**Sync to-dos with a Linear project…**. From then on, open issues assigned
+to you in that project are listed as the folder's to-dos, marked with their
+ID (`DUB-123`), and **Send to Linear** in a to-do's menu makes it an issue
+there, assigned to you. Nothing else goes to Linear. A linked to-do and its
+issue keep the same title, and checking one off completes the other (in the
+team's first Done state; unchecking moves it back to Todo). Each side is
+compared with how both stood at the last sync, so whichever changed wins;
+if both did, the later change. An issue that's reassigned or moved to
+another project leaves your to-dos. One that's deleted or archived leaves
+its to-do here, unlinked. Deleting a linked to-do here leaves the issue in
+Linear and doesn't pull it in again. Huckit syncs about once a minute, a
+couple of seconds after a change here, and when its window comes to the
+front. It calls Linear's API through `curl`, with the key passed on stdin so
+it isn't visible to other processes. What's linked is kept in
+`<data dir>/linear.json`; **Disconnect** forgets the key and the links, and
+the to-dos stay.
 
 **What you asked.** Each Claude tab in the sidebar has your prompts listed
 under it, one line each: the latest eight, with "⋯ N earlier" for the rest.

@@ -7,6 +7,7 @@ mod editor;
 mod help;
 mod input;
 mod intro;
+mod linear;
 mod links;
 mod overview;
 mod panes;

@@ -167,7 +167,7 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
                     section(ui, "HOME");
                 }
                 let selected = i == picker.selected;
-                let resp = row(ui, &picker.display(&entry.path), entry.recent && filtering, selected);
+                let resp = row(ui, &picker.display(&entry.path), entry.recent && filtering, selected, true);
                 if selected && moved {
                     resp.scroll_to_me(None);
                 }
@@ -186,8 +186,100 @@ pub fn folder(ctx: &egui::Context, picker: &mut Picker) -> Outcome<(PathBuf, boo
     }
 }
 
+/// Pick the Linear project a folder's to-dos sync with. A project with
+/// more than one team is listed once per team, since new issues need one.
+pub fn linear_project(
+    ctx: &egui::Context,
+    folder: &str,
+    projects: Option<&crate::linear::Projects>,
+    query: &mut String,
+    selected: &mut usize,
+) -> Outcome<crate::linear::Project> {
+    use crate::linear::Projects;
+    let keys = take_keys(ctx);
+    if keys.escape {
+        return Outcome::Cancel;
+    }
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let shown: Vec<&crate::linear::Project> = match projects {
+        Some(Projects::Loaded(list)) => list
+            .iter()
+            .filter(|p| {
+                let hay = format!("{} {}", p.name, p.team_key).to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    *selected = (*selected).min(shown.len().saturating_sub(1));
+    if keys.up {
+        *selected = selected.saturating_sub(1);
+    }
+    if keys.down && *selected + 1 < shown.len() {
+        *selected += 1;
+    }
+    if keys.enter || keys.cmd_enter {
+        return match shown.get(*selected) {
+            Some(p) => Outcome::Done((*p).clone()),
+            None => Outcome::Open,
+        };
+    }
+    let moved = keys.up || keys.down;
+    let before = query.clone();
+    let (clicked, outside) = modal(ctx, WIDTH, |ui| {
+        heading(ui, &format!("Sync {folder}'s to-dos with a Linear project"));
+        field(ui, query, "Search projects", false);
+        let mut clicked = None;
+        egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+            let empty = match projects {
+                None | Some(Projects::Loading) => Some("Loading your workspace's projects…".to_string()),
+                Some(Projects::Failed(e)) => Some(format!("Couldn't load the projects: {e}")),
+                Some(Projects::Loaded(list)) if list.is_empty() => Some("The workspace has no open projects.".into()),
+                Some(Projects::Loaded(_)) if shown.is_empty() => Some("No projects match.".into()),
+                _ => None,
+            };
+            if let Some(text) = empty {
+                ui.add_space(8.0);
+                ui.label(RichText::new(text).color(theme::muted()));
+            }
+            let teams = |id: &str| shown.iter().filter(|p| p.id == id).count();
+            for (i, p) in shown.iter().enumerate() {
+                let label = if teams(&p.id) > 1 { format!("{} · {}", p.name, p.team_key) } else { p.name.clone() };
+                let resp = row(ui, &label, false, i == *selected, false);
+                if i == *selected && moved {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    clicked = Some((*p).clone());
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Open issues assigned to you there become this folder's to-dos, and a to-do you send becomes \
+                 an issue there, assigned to you.",
+            )
+            .size(12.0)
+            .color(theme::muted()),
+        );
+        hint(ui, "↑↓ choose   ⏎ sync with it   Esc cancel");
+        clicked
+    });
+    if *query != before {
+        *selected = 0;
+    }
+    match (clicked, outside) {
+        (Some(p), _) => Outcome::Done(p),
+        (None, true) => Outcome::Cancel,
+        _ => Outcome::Open,
+    }
+}
+
 /// One folder in the list: its name, then where it is.
-fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui::Response {
+/// `tab_hint` marks the selected row with Tab ›, for a list Tab can look
+/// inside.
+fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool, tab_hint: bool) -> egui::Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let painter = ui.painter();
@@ -207,7 +299,7 @@ fn row(ui: &mut egui::Ui, shown: &str, recent_tag: bool, selected: bool) -> egui
     painter.galley(egui::pos2(x, y - name_galley.size().y / 2.0), name_galley.clone(), name_color);
     // The selected row says how to look inside it, since that's easy to miss.
     let mut right = rect.right() - 10.0;
-    if selected {
+    if selected && tab_hint {
         let cap = painter.layout_no_wrap("Tab ›".into(), FontId::proportional(11.0), theme::text());
         let cap_rect = egui::Rect::from_min_size(
             egui::pos2(right - cap.size().x - 10.0, y - cap.size().y / 2.0 - 2.0),

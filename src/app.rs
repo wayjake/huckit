@@ -23,6 +23,7 @@ use crate::dialog::{self, Outcome};
 use crate::help::{self, Help};
 use crate::input::{self, MouseButton};
 use crate::intro::{self, Choice};
+use crate::linear::{self, Linear};
 use crate::links;
 use crate::overview;
 use crate::panes;
@@ -301,6 +302,8 @@ enum Dialog {
     /// A new to-do in `folder`, for `session` (its ID and folder) if given,
     /// or new text for the to-do `editing`. `about` names what it's for.
     Todo { folder: PathBuf, session: Option<(String, PathBuf)>, about: String, text: String, editing: Option<String> },
+    /// Which Linear project `folder` syncs with. `query` narrows the list.
+    LinearProject { folder: PathBuf, query: String, selected: usize },
 }
 
 /// Something done to a to-do from the sidebar, after it's drawn.
@@ -320,6 +323,22 @@ enum TodoAct {
     AddToFolder(PathBuf),
     ToggleDone(PathBuf),
     ClearDone(PathBuf),
+    /// Make a Linear issue for it, in its folder's project.
+    SendToLinear(String),
+    /// Open its issue in the browser.
+    OpenInLinear(String),
+    /// Pick a Linear project for a folder, or stop syncing it.
+    LinkFolder(PathBuf),
+    UnlinkFolder(PathBuf),
+}
+
+/// What a to-do's menu offers for Linear.
+#[derive(Clone, Copy, Default)]
+struct TodoLinear<'a> {
+    /// Its issue's page, when it has one.
+    url: Option<&'a str>,
+    /// Its folder is linked and it has no issue yet.
+    can_send: bool,
 }
 
 /// Where a to-do is listed, which says what clicking it does.
@@ -466,6 +485,10 @@ pub struct App {
     todos: Todos,
     /// Folders whose checked-off to-dos are listed, not folded into one row.
     done_shown: Vec<PathBuf>,
+    /// To-dos synced with Linear issues, once connected (Preferences).
+    linear: Linear,
+    /// The API key field in Preferences, as pasted.
+    linear_paste: String,
 }
 
 /// Scrolling fullscreen Claude until a prompt's row shows up.
@@ -600,6 +623,8 @@ impl App {
             sync_paste: String::new(),
             todos: Todos::load(),
             done_shown: Vec::new(),
+            linear: Linear::load(),
+            linear_paste: String::new(),
         };
 
         app.restore(saved);
@@ -1346,6 +1371,21 @@ impl App {
         self.open_dialog(Dialog::Todo { about: state::folder_name(&folder), folder, session: None, text, editing: Some(id.to_string()) });
     }
 
+    /// A to-do's Linear side: what its menu offers, and its issue's ID
+    /// for the row (DUB-123), or "sending" while that's being made.
+    fn todo_linear<'a>(&'a self, t: &todo::Todo) -> (TodoLinear<'a>, Option<&'a str>) {
+        if self.linear.connected().is_none() {
+            return (TodoLinear::default(), None);
+        }
+        match self.linear.state.tracked_for(&t.id) {
+            Some(tr) => {
+                let badge = if tr.pending || tr.identifier.is_empty() { "sending" } else { tr.identifier.as_str() };
+                (TodoLinear { url: Some(tr.url.as_str()).filter(|u| !u.is_empty()), can_send: false }, Some(badge))
+            }
+            None => (TodoLinear { url: None, can_send: self.linear.state.link_for(&t.folder).is_some() }, None),
+        }
+    }
+
     /// Whether a tab has this Claude session open.
     fn session_open(&self, session: &str) -> bool {
         self.tabs.iter().any(|t| t.claude_session.as_deref() == Some(session))
@@ -1392,6 +1432,7 @@ impl App {
             TodoAct::Done(id, done) => {
                 let text = self.todos.get(&id).map(|t| t.text.clone()).unwrap_or_default();
                 let changed = self.todos.set_done(&id, done);
+                self.linear.touched(&id);
                 if changed && done {
                     self.toast(format!("Done: {}", truncate(&text, 60)));
                 }
@@ -1401,7 +1442,13 @@ impl App {
                 self.ask_edit_todo(&id);
                 false
             }
-            TodoAct::Delete(id) => self.todos.remove(&id),
+            TodoAct::Delete(id) => {
+                let removed = self.todos.remove(&id);
+                // A linked one's issue stays in Linear; the next sync notes
+                // that it was dismissed here.
+                self.linear.nudge();
+                removed
+            }
             TodoAct::Start(id) => {
                 self.start_todo(&id);
                 false
@@ -1429,9 +1476,52 @@ impl App {
                 false
             }
             TodoAct::ClearDone(folder) => self.todos.clear_done(&folder),
+            TodoAct::SendToLinear(id) => {
+                if let Some(t) = self.todos.get(&id).cloned()
+                    && let Err(e) = self.linear.send(&t)
+                {
+                    self.toast(e);
+                }
+                false
+            }
+            TodoAct::OpenInLinear(url) => {
+                open_link(&url);
+                false
+            }
+            TodoAct::LinkFolder(folder) => {
+                self.linear.load_projects();
+                self.open_dialog(Dialog::LinearProject { folder, query: String::new(), selected: 0 });
+                false
+            }
+            TodoAct::UnlinkFolder(folder) => {
+                self.linear.unlink(&folder, &self.todos);
+                self.toast(format!("{} no longer syncs with Linear. Its to-dos stay.", state::folder_name(&folder)));
+                false
+            }
         };
         if changed {
             self.todos.save();
+        }
+    }
+
+    /// Picks up what Linear sent and starts the next sync when it's due.
+    fn linear_tick(&mut self) {
+        let tick = self.linear.tick(&mut self.todos);
+        if tick.todos_changed {
+            self.todos.save();
+        }
+        match tick.connected {
+            Some(Ok(account)) => {
+                self.linear_paste.clear();
+                self.toast(format!("Connected to Linear: {} as {}", account.workspace, account.name));
+            }
+            Some(Err(e)) => self.toast(format!("Couldn't connect to Linear: {e}")),
+            None => {}
+        }
+        match tick.notes.as_slice() {
+            [] => {}
+            [one] => self.toast(one.clone()),
+            [first, rest @ ..] => self.toast(format!("{first} (and {} more from Linear)", rest.len())),
         }
     }
 
@@ -1760,6 +1850,14 @@ impl App {
                     error: self.sync.as_ref().and_then(|s| s.error.clone()),
                     no_folder: self.sync_on && self.sync.is_none(),
                 },
+                prefs::LinearPrefs {
+                    connected: self.linear.connected().map(|a| (a.workspace.clone(), a.name.clone())),
+                    paste: &mut self.linear_paste,
+                    connecting: self.linear.connecting(),
+                    error: self.linear.error.clone().or_else(|| self.linear.key_error.clone()),
+                    synced: self.linear.synced_at.map(|t| overview::age(SystemTime::now().duration_since(t).unwrap_or_default())).map(|a| if a == "now" { "just now".into() } else { format!("{a} ago") }),
+                    links: self.linear.state.links.iter().map(|l| format!("{} with {}", state::folder_name(&l.folder), l.project)).collect(),
+                },
             ) {
                 prefs::Outcome::Open => {}
                 prefs::Outcome::Close => return,
@@ -1790,6 +1888,11 @@ impl App {
                     self.sync_folder = folder;
                     self.start_sync();
                     self.mark_dirty();
+                }
+                prefs::Outcome::ConnectLinear(key) => self.linear.connect(&key),
+                prefs::Outcome::DisconnectLinear => {
+                    self.linear.disconnect();
+                    self.toast("Disconnected from Linear. Your to-dos stay here.".into());
                 }
                 prefs::Outcome::CopySyncKey => {
                     if let Some(code) = self.sync.as_ref().and_then(|s| s.key_code()) {
@@ -1920,6 +2023,19 @@ impl App {
                     }
                 }
             }
+            Dialog::LinearProject { folder, query, selected } => {
+                let name = state::folder_name(folder);
+                match dialog::linear_project(ctx, &name, self.linear.projects.as_ref(), query, selected) {
+                    Outcome::Open => {}
+                    Outcome::Cancel => return,
+                    Outcome::Done(project) => {
+                        let folder = folder.clone();
+                        self.linear.link(&folder, &project);
+                        self.toast(format!("{name} syncs with {} in Linear", project.name));
+                        return;
+                    }
+                }
+            }
             Dialog::Todo { folder, session, about, text, editing } => {
                 let place = state::folder_name(folder);
                 let (title, note, action, alt) = match (editing.is_some(), session.is_some()) {
@@ -1942,7 +2058,13 @@ impl App {
                     Outcome::Cancel => return,
                     Outcome::Done(to_folder) => {
                         let changed = match editing {
-                            Some(id) => self.todos.edit(id, text),
+                            Some(id) => {
+                                let changed = self.todos.edit(id, text);
+                                if changed {
+                                    self.linear.touched(id);
+                                }
+                                changed
+                            }
                             None => {
                                 let session = if to_folder { None } else { session.clone() };
                                 self.todos.add(folder, text, session).is_some()
@@ -2290,6 +2412,15 @@ impl App {
             Some(Dialog::RemoveWorktree { wt, changes, tabs, branch, .. }) => {
                 format!("remove-worktree {} changes={changes} tabs={} branch={branch}", wt.name(), tabs.len())
             }
+            Some(Dialog::LinearProject { folder, query, selected }) => {
+                let shown = match &self.linear.projects {
+                    None => "none".to_string(),
+                    Some(linear::Projects::Loading) => "loading".to_string(),
+                    Some(linear::Projects::Failed(e)) => format!("failed: {e}"),
+                    Some(linear::Projects::Loaded(list)) => format!("{:?}", list.iter().map(|p| format!("{} · {}", p.name, p.team_key)).collect::<Vec<_>>()),
+                };
+                format!("linear-project folder={} query={query:?} selected={selected} projects={shown}", state::folder_name(folder))
+            }
             Some(Dialog::Todo { folder, session, text, editing, .. }) => {
                 format!("todo folder={} session={:?} editing={} text={text:?}", state::folder_name(folder), session.as_ref().map(|s| &s.0), editing.is_some())
             }
@@ -2297,6 +2428,7 @@ impl App {
         let trees: Vec<String> = self.worktrees.values().flatten().map(Worktree::name).collect();
         out.push_str(&format!("=== worktrees {trees:?}\n"));
         out.push_str(&format!("=== dialog {dialog}\n"));
+        out.push_str(&format!("=== linear {}\n", self.linear.describe()));
         let folders: Vec<String> = self.sidebar_folders().iter().map(|(f, ids)| format!("{} ({} tabs)", state::folder_name(f), ids.len())).collect();
         out.push_str(&format!("=== sidebar folders {folders:?}\n"));
         for t in &self.todos.items {
@@ -2611,6 +2743,7 @@ impl App {
     fn window_focus(&mut self, focused: bool) {
         if focused && !self.window_focused {
             self.updater.nudge();
+            self.linear.nudge();
         }
         self.window_focused = focused;
         self.send_focus(self.active, focused);
@@ -2715,6 +2848,7 @@ impl App {
         let mut jump: Option<(u64, usize)> = None;
         let mut copy: Option<String> = None;
         let mut todo_act: Option<TodoAct> = None;
+        let linear_on = self.linear.connected().is_some();
         let active_group = self.active_tab().map(|t| t.group.clone());
         // Folders with only to-dos come after these, with no ⌘ number.
         let numbered = self.folders().len().min(9);
@@ -2817,6 +2951,21 @@ impl App {
                     if ui.button("Add a to-do…").clicked() {
                         todo_act = Some(TodoAct::AddToFolder(folder.clone()));
                     }
+                    if linear_on {
+                        match self.linear.state.link_for(&folder) {
+                            Some(link) => {
+                                ui.label(egui::RichText::new(format!("Syncs with {} in Linear", link.project)).small().color(theme::muted()));
+                                if ui.button("Stop syncing with Linear").clicked() {
+                                    todo_act = Some(TodoAct::UnlinkFolder(folder.clone()));
+                                }
+                            }
+                            None => {
+                                if ui.button("Sync to-dos with a Linear project…").clicked() {
+                                    todo_act = Some(TodoAct::LinkFolder(folder.clone()));
+                                }
+                            }
+                        }
+                    }
                 });
 
                 // A collapsed folder keeps its row but lists no sessions.
@@ -2898,13 +3047,14 @@ impl App {
                     // Its to-dos, whether or not its prompts are listed.
                     if let Some(session) = tab.claude_session.as_deref() {
                         for t in self.todos.for_session(session) {
-                            let (resp, checked) = draw_todo(ui, s(42.0), t, TodoPlace::Tab, z);
+                            let (lin, badge) = self.todo_linear(t);
+                            let (resp, checked) = draw_todo(ui, s(42.0), t, TodoPlace::Tab, badge, z);
                             if checked {
                                 todo_act = Some(TodoAct::Done(t.id.clone(), true));
                             } else if resp.clicked() {
                                 todo_act = Some(TodoAct::Edit(t.id.clone()));
                             }
-                            todo_menu(&resp, t, TodoPlace::Tab, &mut todo_act);
+                            todo_menu(&resp, t, TodoPlace::Tab, lin, &mut todo_act);
                         }
                     }
                     // The open session shows what it runs on, unless its list is folded away.
@@ -3127,13 +3277,14 @@ impl App {
                     let open_session = |s: &str| self.session_open(s);
                     for t in self.todos.in_folder(&folder, open_session) {
                         let place = if t.session.is_some() { TodoPlace::Closed } else { TodoPlace::Folder };
-                        let (resp, checked) = draw_todo(ui, s(22.0), t, place, z);
+                        let (lin, badge) = self.todo_linear(t);
+                        let (resp, checked) = draw_todo(ui, s(22.0), t, place, badge, z);
                         if checked {
                             todo_act = Some(TodoAct::Done(t.id.clone(), true));
                         } else if resp.clicked() {
                             todo_act = Some(if place == TodoPlace::Closed { TodoAct::Resume(t.id.clone()) } else { TodoAct::Edit(t.id.clone()) });
                         }
-                        todo_menu(&resp, t, place, &mut todo_act);
+                        todo_menu(&resp, t, place, lin, &mut todo_act);
                     }
                     // Checked off: folded into one row that lists them.
                     let done = self.todos.done_in(&folder);
@@ -3164,11 +3315,12 @@ impl App {
                         });
                         if shown {
                             for t in done {
-                                let (resp, checked) = draw_todo(ui, s(22.0), t, TodoPlace::Done, z);
+                                let (lin, badge) = self.todo_linear(t);
+                                let (resp, checked) = draw_todo(ui, s(22.0), t, TodoPlace::Done, badge, z);
                                 if checked {
                                     todo_act = Some(TodoAct::Done(t.id.clone(), false));
                                 }
-                                todo_menu(&resp, t, TodoPlace::Done, &mut todo_act);
+                                todo_menu(&resp, t, TodoPlace::Done, lin, &mut todo_act);
                             }
                         }
                     }
@@ -4421,6 +4573,7 @@ impl eframe::App for App {
             }
         }
         self.restart_when_idle();
+        self.linear_tick();
         if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
             self.save();
         }
@@ -4604,7 +4757,7 @@ fn is_inherited(p: &prompts::Prompt, forked_at: Option<&str>) -> bool {
 /// One to-do in the sidebar: a box at `x` to check it off, then its text,
 /// and on the right how old it is, or that its session can be resumed.
 /// Returns the row, and whether its box was clicked.
-fn draw_todo(ui: &mut egui::Ui, x: f32, t: &todo::Todo, place: TodoPlace, z: f32) -> (egui::Response, bool) {
+fn draw_todo(ui: &mut egui::Ui, x: f32, t: &todo::Todo, place: TodoPlace, badge: Option<&str>, z: f32) -> (egui::Response, bool) {
     let s = |v: f32| (v * z * 8.0).round() / 8.0;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, s(20.0)), Sense::click());
@@ -4627,6 +4780,8 @@ fn draw_todo(ui: &mut egui::Ui, x: f32, t: &todo::Todo, place: TodoPlace, z: f32
         painter.add(egui::Shape::line(tick, Stroke::new(1.4, color)));
     }
     let note = match place {
+        // Its Linear issue says more than its age.
+        _ if badge.is_some() => badge.map(str::to_string),
         TodoPlace::Closed => Some("resume".to_string()),
         TodoPlace::Done => None,
         _ => Some(overview::age(Duration::from_secs(todo::now_secs().saturating_sub(t.created)))),
@@ -4671,7 +4826,7 @@ fn draw_todo(ui: &mut egui::Ui, x: f32, t: &todo::Todo, place: TodoPlace, z: f32
 }
 
 /// A to-do's right-click menu.
-fn todo_menu(resp: &egui::Response, t: &todo::Todo, place: TodoPlace, act: &mut Option<TodoAct>) {
+fn todo_menu(resp: &egui::Response, t: &todo::Todo, place: TodoPlace, linear: TodoLinear, act: &mut Option<TodoAct>) {
     resp.context_menu(|ui| {
         let id = || t.id.clone();
         match place {
@@ -4705,8 +4860,17 @@ fn todo_menu(resp: &egui::Response, t: &todo::Todo, place: TodoPlace, act: &mut 
         if matches!(place, TodoPlace::Tab | TodoPlace::Closed) && ui.button("Keep it for the folder, not this session").clicked() {
             *act = Some(TodoAct::Unlink(id()));
         }
+        if linear.can_send && place != TodoPlace::Done && ui.button("Send to Linear").clicked() {
+            *act = Some(TodoAct::SendToLinear(id()));
+        }
+        if let Some(url) = linear.url
+            && ui.button("Open in Linear").clicked()
+        {
+            *act = Some(TodoAct::OpenInLinear(url.to_string()));
+        }
         ui.separator();
-        if ui.button("Delete").clicked() {
+        let label = if linear.url.is_some() { "Delete here (the issue stays in Linear)" } else { "Delete" };
+        if ui.button(label).clicked() {
             *act = Some(TodoAct::Delete(id()));
         }
     });

@@ -270,6 +270,14 @@ fn claude(ui: &mut egui::Ui) {
          row, where you can bring one back. A folder with to-dos left stays in the sidebar after its last \
          tab closes.",
     );
+    section(ui, "Linear");
+    para(
+        ui,
+        "Paste a personal Linear API key in Preferences, then right-click a folder and pick the Linear \
+         project its to-dos sync with. Open issues assigned to you there are listed as to-dos, with their \
+         ID, and Send to Linear in a to-do's menu makes it an issue, assigned to you. Titles and checking \
+         off sync both ways, about once a minute. Deleting a to-do here leaves its issue in Linear.",
+    );
     section(ui, "Finding what you asked");
     para(
         ui,
