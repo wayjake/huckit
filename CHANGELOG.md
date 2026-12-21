@@ -10,6 +10,24 @@ the release is about. What's new and the GitHub release notes
 (wrapped lines are indented two spaces), `**bold**` and `` `code` `` work, and
 a line on its own is a paragraph.
 
+## 0.1.0-beta.13 · 2026-12-21
+
+Your to-dos and your Linear issues, kept in step: connect a workspace, link a
+project folder to a Linear project, and the issues assigned to you show up as
+its to-dos.
+
+- **Connect Linear.** Paste a personal API key under **Linear** in
+  Preferences. Huckit keeps it in your keychain and says which workspace
+  you're connected to.
+- **Sync a folder.** Right-click a folder and choose **Sync to-dos with a
+  Linear project…**. Open issues assigned to you there are listed as its
+  to-dos, with their ID.
+- **Both ways.** Titles and checking off sync in both directions, about once
+  a minute. **Send to Linear** in a to-do's menu makes it an issue, assigned
+  to you; nothing else is sent. **Open in Linear** opens its issue.
+- Deleting a linked to-do here leaves the issue in Linear. An issue that's
+  reassigned or moved to another project leaves your to-dos.
+
 ## 0.1.0-beta.12 · 2026-12-17
 
 To-dos that stay with a Claude session, or with a project, until you check
